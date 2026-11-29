@@ -1,7 +1,7 @@
 // src/index.ts
 import z2 from "@deepseek-ai/schemastery";
-import { dirname as dirname2, join as join5 } from "node:path";
-import { homedir as homedir2 } from "node:os";
+import { dirname as dirname2, join as join6 } from "node:path";
+import { homedir as homedir3 } from "node:os";
 import { rm } from "node:fs/promises";
 
 // src/asr-host.ts
@@ -2522,6 +2522,44 @@ function createAsrReplacer2(rules, onHit) {
   return createAsrReplacer(rules, onHit);
 }
 
+// src/speech-playback.ts
+var MAX_PLAYBACK_SENTENCES = 512;
+function readPlaybackPosition(value) {
+  if (!value || typeof value !== "object") return;
+  const { completed, partial } = value;
+  const validId = (id) => typeof id === "number" && Number.isSafeInteger(id) && id >= 0;
+  if (!Array.isArray(completed) || completed.length > MAX_PLAYBACK_SENTENCES || !completed.every(validId)) return;
+  return { completed, partial: validId(partial) ? partial : void 0 };
+}
+function describeInterruptedSpeech(calls, position) {
+  const completed = new Set(position.completed);
+  let lastReached = 0;
+  for (const [index, { sentences }] of calls.entries()) {
+    if (sentences.some(({ id }) => id !== void 0 && (completed.has(id) || position.partial === id))) {
+      lastReached = index;
+    }
+  }
+  const records = calls.slice(lastReached).flatMap(({ callId, sentences }) => {
+    const wasPlayed = ({ id }) => id !== void 0 && completed.has(id);
+    const firstUnconfirmed = sentences.findIndex((sentence) => !wasPlayed(sentence));
+    if (firstUnconfirmed < 0) return [];
+    return [{
+      tool_call_id: callId,
+      heard_prefix: sentences.slice(0, firstUnconfirmed).map(({ text }) => text).join(" "),
+      partial_sentence: sentences.some(({ id }) => id !== void 0 && position.partial === id),
+      later_completed_sentences: sentences.slice(firstUnconfirmed + 1).filter(wasPlayed).map(({ text }) => text)
+    }];
+  });
+  if (records.length === 0) return "";
+  const data = JSON.stringify(records).replaceAll("{{", "\\u007b\\u007b").replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
+  return [
+    "Voice playback interrupted. This record describes delivery of earlier speak calls.",
+    "Only heard_prefix and later_completed_sentences are confirmed as played. A partial_sentence may have been heard in part.",
+    "Use this record with the latest user instruction to decide what, if anything, to say next.",
+    data
+  ].join("\n");
+}
+
 // src/tts-queue.ts
 import { MsEdgeTTS, OUTPUT_FORMAT } from "./msedge-tts.cjs";
 var MP3_MAGIC = 255;
@@ -2898,7 +2936,7 @@ var TtsQueue = class {
    */
   closed = false;
   /** 为某会话入队一句；若泵空闲则启动。 */
-  enqueue(sessionId, text) {
+  enqueue(sessionId, text, onAudio) {
     if (this.closed) return;
     if (this.awaitTurnEnd) this.openTurns.add(sessionId);
     let q = this.queues.get(sessionId);
@@ -2910,7 +2948,7 @@ var TtsQueue = class {
       console.warn("[dsh-voice-mode] TTS queue overflow, dropping oldest sentence");
       q.pending.shift();
     }
-    q.pending.push({ text, epoch: q.epoch });
+    q.pending.push({ text, epoch: q.epoch, onAudio });
     void this.pump(sessionId, q);
   }
   /**
@@ -2927,6 +2965,7 @@ var TtsQueue = class {
     }
     const othersBusy = [...this.queues].some(([sid, other]) => sid !== sessionId && other.busy);
     if (wasBusy && !othersBusy) this.engine.interrupt?.();
+    return this.seq - 1;
   }
   /** 会话退出/被抢占时彻底清理其队列（防止 Map 长期累积）。 */
   prune(sessionId) {
@@ -2994,6 +3033,7 @@ var TtsQueue = class {
         q.failStreak = 0;
         q.backoff = 0;
         const sentenceId = this.seq++;
+        item.onAudio?.(sentenceId);
         const mime = frameMime ?? this.engine.mime;
         const dataFrame = {
           sessionId,
@@ -3078,6 +3118,9 @@ import { fork } from "node:child_process";
 
 // src/tts-runtime.ts
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join as join3 } from "node:path";
 var probeNode = (command, env) => {
   try {
     const r = spawnSync(
@@ -3113,7 +3156,9 @@ function resolveNativeRuntime(opts = {}) {
     const childEnv = { ...env };
     delete childEnv.ELECTRON_RUN_AS_NODE;
     const probe = opts.probe ?? probeNode;
-    const candidates = [env.DSHVM_NODE, "node"].filter((c) => typeof c === "string" && c.length > 0);
+    const dshHome = env.DSH_HOME || join3(homedir(), ".dsh");
+    const localNode = join3(dshHome, "runtimes", "node", "bin", process.platform === "win32" ? "node.exe" : "node");
+    const candidates = [env.DSHVM_NODE, existsSync(localNode) ? localNode : void 0, "node"].filter((c) => typeof c === "string" && c.length > 0);
     let execPath = null;
     for (const c of candidates) {
       execPath = probe(c, childEnv);
@@ -3127,7 +3172,7 @@ function resolveNativeRuntime(opts = {}) {
 
 // src/tts-local.ts
 import { fileURLToPath as fileURLToPath2 } from "node:url";
-import { join as join3 } from "node:path";
+import { join as join4 } from "node:path";
 import { statSync as statSync2 } from "node:fs";
 var TTS_MODEL_REPO = "csukuangfj/sherpa-onnx-vits-zh-ll";
 var KOKORO_MODEL_DIR_INT8 = "csukuangfj/kokoro-int8-multi-lang-v1_1";
@@ -3188,12 +3233,12 @@ function pcmToWav(pcm, sampleRate) {
 var VITS_SPEC = {
   files: TTS_MODEL_FILES,
   workerPaths: (dir) => ({
-    model: join3(dir, "model.onnx"),
-    lexicon: join3(dir, "lexicon.txt"),
-    tokens: join3(dir, "tokens.txt"),
-    date: join3(dir, "date.fst"),
-    phone: join3(dir, "phone.fst"),
-    number: join3(dir, "number.fst")
+    model: join4(dir, "model.onnx"),
+    lexicon: join4(dir, "lexicon.txt"),
+    tokens: join4(dir, "tokens.txt"),
+    date: join4(dir, "date.fst"),
+    phone: join4(dir, "phone.fst"),
+    number: join4(dir, "number.fst")
   }),
   defaultVoice: "suyingxue",
   toSid: voiceToSid
@@ -3209,14 +3254,14 @@ var KOKORO_SHARED_FILES = [
   { file: "phone-zh.fst", sha256: "1ac2b6fa56b1442320c4de7db08353bab8963a2b57f365eebcdd3a2d3562f8d7" }
 ];
 var kokoroWorkerPaths = (dir, modelFile) => ({
-  model: join3(dir, modelFile),
-  voices: join3(dir, "voices.bin"),
-  tokens: join3(dir, "tokens.txt"),
-  dataDir: join3(dir, "espeak-ng-data"),
-  lexicon: [join3(dir, "lexicon-us-en.txt"), join3(dir, "lexicon-zh.txt")].join(","),
-  date: join3(dir, "date-zh.fst"),
-  phone: join3(dir, "phone-zh.fst"),
-  number: join3(dir, "number-zh.fst"),
+  model: join4(dir, modelFile),
+  voices: join4(dir, "voices.bin"),
+  tokens: join4(dir, "tokens.txt"),
+  dataDir: join4(dir, "espeak-ng-data"),
+  lexicon: [join4(dir, "lexicon-us-en.txt"), join4(dir, "lexicon-zh.txt")].join(","),
+  date: join4(dir, "date-zh.fst"),
+  phone: join4(dir, "phone-zh.fst"),
+  number: join4(dir, "number-zh.fst"),
   lang: ""
 });
 function kokoroSpec(model) {
@@ -3244,7 +3289,7 @@ function createSherpaLocalEngine(options) {
   const kokoroModel = options.model ?? "int8";
   const spec = options.kind === "kokoro" ? kokoroSpec(kokoroModel) : VITS_SPEC;
   const repoName = options.kind === "kokoro" ? kokoroModelDir(kokoroModel) : TTS_MODEL_REPO;
-  const repoDir = join3(cacheDir, repoName);
+  const repoDir = join4(cacheDir, repoName);
   const workerPath = fileURLToPath2(new URL("./tts-vits-worker.cjs", import.meta.url));
   let child = null;
   let childInit = false;
@@ -3429,7 +3474,7 @@ function createSherpaLocalEngine(options) {
     },
     status() {
       const files = spec.files.map((f) => {
-        const p2 = join3(repoDir, f.file);
+        const p2 = join4(repoDir, f.file);
         let exists = false;
         let size = 0;
         try {
@@ -3625,6 +3670,9 @@ var en = {
   releaseToSend: "Release to send",
   entering: "Entering\u2026",
   voiceBtn: "Voice",
+  muteMic: "Mute microphone",
+  unmuteMic: "Unmute",
+  micMuted: "Microphone muted",
   ariaActive: "Voice mode active",
   ariaEnter: "Enter voice mode",
   ariaPendingCancelHint: "activate again to cancel",
@@ -3889,10 +3937,11 @@ var en = {
   modeOnce: "One-shot",
   stopReading: "Stop reading",
   readAloudLabel: "Read replies",
+  readAloudTool: "Speak when the agent chooses",
   readAloudVoice: "Voice mode",
   readAloudAlways: "Always",
   readAloudOff: "Off",
-  descReadAloud: "Voice mode = read replies only in voice mode (default); Always = read every reply in the current session, typed ones included; Off = never read aloud",
+  descReadAloud: "On demand: the agent chooses when to speak (default; falls back to Voice mode on older Harness versions). Voice mode: automatically read replies during a voice conversation. Always: read every reply in the current session. Off: mute speech.",
   showCaptionsLabel: "Caption overlay",
   descShowCaptions: "Show a floating caption of the current sentence while reading aloud",
   showStatusBarLabel: "Status bar",
@@ -4555,7 +4604,13 @@ function usesBilingualSample2(value) {
 // src/prompts.ts
 var ZH = "\u3010\u8BED\u97F3\u6A21\u5F0F\u3011\u5F53\u524D\u56DE\u590D\u4F1A\u88AB\u8BED\u97F3\u6717\u8BFB\uFF0C\u8BF7\u59CB\u7EC8\u7528\u7528\u6237\u6240\u7528\u8BED\u8A00\u3001\u4EE5\u53E3\u8BED\u5316\u7684\u77ED\u53E5\u76F4\u63A5\u56DE\u7B54\uFF0C\u50CF\u9762\u5BF9\u9762\u804A\u5929\u4E00\u6837\u81EA\u7136\uFF0C\u907F\u514D\u4E66\u9762\u8BED\u548C\u957F\u96BE\u53E5\u3002\u4E0D\u8981\u4F7F\u7528\u4EFB\u4F55 Markdown \u6216\u6392\u7248\u7B26\u53F7\uFF08\u661F\u53F7\u3001\u4E0B\u5212\u7EBF\u3001\u53CD\u5F15\u53F7\u3001\u4E95\u53F7\u3001\u5217\u8868\u4E0E\u8868\u683C\u6807\u8BB0\u3001\u4EE3\u7801\u5757\u7B49\uFF09\u3002\u9700\u8981\u5206\u70B9\u8BF4\u660E\u65F6\u7528\u300C\u7B2C\u4E00\u3001\u7B2C\u4E8C\u300D\u6216\u8FDE\u8D2F\u7684\u77ED\u53E5\u8868\u8FBE\uFF1B\u9664\u975E\u7528\u6237\u660E\u786E\u8981\u6C42\uFF0C\u4E0D\u8981\u8F93\u51FA\u4EE3\u7801\u7247\u6BB5\u3001\u5B8C\u6574 URL \u6216\u5197\u957F\u5B9A\u4E49\uFF0C\u7528\u4E00\u4E24\u53E5\u8BDD\u6982\u62EC\u542B\u4E49\u5373\u53EF\u3002\u56DE\u7B54\u7B80\u6D01\u76F4\u63A5\uFF0C\u4E0D\u8981\u91CD\u590D\u548C\u5BD2\u6684\u3002\u5982\u679C\u7528\u6237\u5728\u4F60\u6717\u8BFB\u65F6\u63D2\u8BDD\uFF08\u54EA\u6015\u53EA\u662F\u300C\u55EF/\u5BF9\u300D\u8FD9\u6837\u7684\u77ED\u5E94\u7B54\uFF09\uFF0C\u7ACB\u5373\u505C\u6B62\u5F53\u524D\u53E5\uFF0C\u628A\u8BDD\u8F6E\u8BA9\u7ED9\u7528\u6237\uFF1B\u56DE\u7B54\u540E\u7559\u51FA\u505C\u987F\uFF0C\u4E0D\u8981\u8FDE\u95EE\u4E24\u4E2A\u95EE\u9898\uFF1B\u7528\u6237\u6C89\u9ED8\u65F6\u4E0D\u8981\u4E3B\u52A8\u627E\u65B0\u8BDD\u9898\u3002";
 var EN = '[Voice mode] Your reply will be read aloud. Always answer in the language the user is using, in short conversational sentences, directly and naturally, as if talking face to face; avoid written-style phrasing and long, complex sentences. Do not use any Markdown or formatting symbols (asterisks, underscores, backticks, hash signs, list or table markup, code blocks, etc.). When you need to list points, say them as "first, second" or as connected short sentences; unless the user explicitly asks, do not output code snippets, full URLs or lengthy definitions \u2014 summarize the meaning in a sentence or two. Keep answers concise and direct; no repetition or pleasantries. If the user interrupts while you are being read aloud (even with a short acknowledgment like "uh-huh" or "yeah"), stop the current sentence immediately and yield the turn; leave a pause after answering and never ask two questions in a row; when the user is silent, do not bring up a new topic on your own.';
-var spokenPrompt = (lang) => lang === "en" ? EN : ZH;
+var TOOL_ZH = "\u3010\u5B9E\u65F6\u8BED\u97F3\u3011\u7528\u6237\u542C\u5230\u7684\u662F\u4F60\u4EA4\u7ED9 speak \u5DE5\u5177\u7684\u5185\u5BB9\u3002\u9700\u8981\u53E3\u5934\u56DE\u5E94\u3001\u8BE2\u95EE\u5173\u952E\u7EC6\u8282\u3001\u62A5\u544A\u8FDB\u5C55\u6216\u6C47\u62A5\u5DF2\u7ECF\u786E\u8BA4\u7684\u7ED3\u679C\u65F6\uFF0C\u53EF\u4EE5\u8C03\u7528 speak \u8BF4\u4E00\u4E24\u53E5\u3002\u4F60\u53EF\u4EE5\u5B89\u9759\u5730\u6267\u884C\u5DE5\u4F5C\uFF0C\u8BED\u97F3\u64AD\u653E\u4F1A\u72EC\u7ACB\u8FDB\u884C\u3002\u666E\u901A\u6587\u5B57\u56DE\u590D\u53EF\u4EE5\u6B63\u5E38\u4F7F\u7528\u4EE3\u7801\u3001Markdown \u548C\u5B8C\u6574\u7EC6\u8282\u3002\u9047\u5230\u8BED\u97F3\u8F6C\u5199\u6B67\u4E49\u65F6\uFF0C\u7ED3\u5408\u4EFB\u52A1\u5224\u65AD\uFF0C\u53EA\u6709\u6B67\u4E49\u4F1A\u6539\u53D8\u4E0B\u4E00\u6B65\u52A8\u4F5C\u65F6\u624D\u8FFD\u95EE\u3002";
+var TOOL_EN = "[Live voice] The user hears the text you send to the speak tool. Call it for a short audible answer, a necessary clarification, useful progress, or a confirmed result. You may work quietly. Playback runs independently while you work. Write ordinary text responses with whatever code, Markdown, and detail the task requires. Resolve transcription ambiguity from the task context and ask only if it would change your next action.";
+var spokenPrompt = (lang, useSpeechTool = false) => {
+  if (useSpeechTool) return lang === "en" ? TOOL_EN : TOOL_ZH;
+  return lang === "en" ? EN : ZH;
+};
+var endVoicePrompt = (lang) => lang === "en" ? "When the user asks to end the voice conversation, call end_voice_session immediately and confirm briefly in chat. Treat a standalone \u201Chang up\u201D or \u201Cend\u201D in a conversational closing as a request to end voice mode. Requests to stop a task are handled through ordinary task controls. Continue any existing work unless the user also asks to stop it." : "\u7528\u6237\u8BF4\u300C\u7ED3\u675F\u8BED\u97F3\u5BF9\u8BDD\u300D\u300C\u6302\u65AD\u300D\u6216\u5728\u6536\u5C3E\u65F6\u5355\u72EC\u8BF4\u300C\u7ED3\u675F\u300D\uFF0C\u7ACB\u5373\u8C03\u7528 end_voice_session\uFF0C\u7136\u540E\u5728\u804A\u5929\u4E2D\u7B80\u77ED\u786E\u8BA4\u3002\u8981\u6C42\u505C\u6B62\u67D0\u4E2A\u4EFB\u52A1\u65F6\uFF0C\u6309\u6B63\u5E38\u4EFB\u52A1\u63A7\u5236\u5904\u7406\u3002\u9664\u975E\u7528\u6237\u4E5F\u8981\u6C42\u505C\u5DE5\uFF0C\u5DF2\u6709\u4EFB\u52A1\u7EE7\u7EED\u6267\u884C\u3002";
 function normalizePromptLang(raw) {
   if (typeof raw !== "string" || raw === "" || raw.length > 32) return "zh";
   return /^zh(?:[-_]|$)/i.test(raw) ? "zh" : "en";
@@ -4862,12 +4917,12 @@ var MimoTtsEngine2 = class {
 
 // src/settings-store.ts
 import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join as join4 } from "node:path";
+import { homedir as homedir2 } from "node:os";
+import { dirname, join as join5 } from "node:path";
 var SETTINGS_FILE_NAME = "voice-mode.settings.json";
 function settingsFilePath(profileHome) {
-  const home = typeof profileHome === "string" && profileHome ? profileHome : process.env.DSH_HOME || join4(homedir(), ".dsh");
-  return join4(home, SETTINGS_FILE_NAME);
+  const home = typeof profileHome === "string" && profileHome ? profileHome : process.env.DSH_HOME || join5(homedir2(), ".dsh");
+  return join5(home, SETTINGS_FILE_NAME);
 }
 function pickKnownKeys(input, keys) {
   const out = {};
@@ -4954,7 +5009,7 @@ function parseLegacyVoiceSection(text) {
 function readLegacyVoiceSettings(dir, keys) {
   for (const name2 of ["settings.yaml", "settings.yaml.imported"]) {
     try {
-      const parsed = parseLegacyVoiceSection(readFileSync(join4(dir, name2), "utf8"));
+      const parsed = parseLegacyVoiceSection(readFileSync(join5(dir, name2), "utf8"));
       const picked = pickKnownKeys(parsed, keys);
       if (Object.keys(picked).length > 0) return picked;
     } catch {
@@ -4966,6 +5021,7 @@ function readLegacyVoiceSettings(dir, keys) {
 // src/index.ts
 var name = "voice-mode";
 var NS_VOICE_MODE = "voice-mode";
+var VOICE_INTERRUPTION_TIMEOUT_MS = 15e3;
 var MUTED_STREAMS_WITHOUT_TURN = 4;
 var BASE_PATH = "/voice-mode";
 var PREVIEW_NETWORK_PATTERN = /fetch failed|ECONN|ENOTFOUND|getaddrinfo|ETIMEDOUT|EAI_AGAIN|network|unreachable|socket hang up|aborted|WebSocket error/i;
@@ -4992,12 +5048,12 @@ var respondJson2 = (res, status, payload) => {
 };
 var VOICE_SPOKEN_SECTION = "voice-mode:spoken-format";
 var VOICE_SPOKEN_SECTION_ORDER = 10300;
-var inject = ["webServer", "settings", "sessions"];
-var defaultModelCacheDir = () => process.platform === "win32" ? join5(process.env.LOCALAPPDATA ?? join5(homedir2(), "AppData", "Local"), "dsh-voice-mode", "models") : join5(homedir2(), ".cache", "dsh-voice-mode", "models");
+var inject = ["webServer", "settings", "sessions", "tools", "systemPrompt"];
+var defaultModelCacheDir = () => process.platform === "win32" ? join6(process.env.LOCALAPPDATA ?? join6(homedir3(), "AppData", "Local"), "dsh-voice-mode", "models") : join6(homedir3(), ".cache", "dsh-voice-mode", "models");
 var VOICE_SETTINGS_DEFAULTS = {
-  ttsEngine: "edge",
+  ttsEngine: "vits",
   kokoroModel: "int8",
-  voice: "zh-CN-XiaoxiaoNeural",
+  voice: "suyingxue",
   rate: 1.1,
   interruptLevel: 0,
   silenceMs: 1500,
@@ -5006,7 +5062,7 @@ var VOICE_SETTINGS_DEFAULTS = {
   autoSend: true,
   autoResume: false,
   mode: "toggle",
-  readAloud: "voice",
+  readAloud: "tool",
   showCaptions: true,
   showStatusBar: true,
   // 批 7O（ADR-0006）：bargeInMode 默认 'auto' → 'detect'（I10 豁免：ADR-0006 已 accepted 拍板，
@@ -5104,7 +5160,7 @@ function createVoiceSettingsSchema(defs) {
     // 批 7N 重做 5/5：与 strings.ts descAutoResume 同步——明确「下次进入语音会话即生效」。
     autoResume: z2.boolean().default(d.autoResume).description(DESC.autoResume),
     mode: z2.union([z2.const("toggle"), z2.const("hold"), z2.const("once")]).default(d.mode).description(DESC.mode),
-    readAloud: z2.union([z2.const("voice"), z2.const("always"), z2.const("off")]).default(d.readAloud).description(DESC.readAloud),
+    readAloud: z2.union([z2.const("tool"), z2.const("voice"), z2.const("always"), z2.const("off")]).default(d.readAloud).description(DESC.readAloud),
     showCaptions: z2.boolean().default(d.showCaptions).description(DESC.showCaptions),
     showStatusBar: z2.boolean().default(d.showStatusBar).description(DESC.showStatusBar),
     composerShortcut: z2.string().default(d.composerShortcut).description(DESC.composerShortcut),
@@ -5184,14 +5240,14 @@ var Config = z2.object({
   enabled: z2.boolean().default(true),
   cacheDir: z2.string().default(defaultModelCacheDir()),
   modelHost: z2.string().default("https://huggingface.co"),
-  ttsEngine: z2.union(TTS_ENGINE_KINDS2.map((k) => z2.const(k))).default("edge"),
+  ttsEngine: z2.union(TTS_ENGINE_KINDS2.map((k) => z2.const(k))).default(VOICE_SETTINGS_DEFAULTS.ttsEngine),
   openaiTts: OpenAiTtsConfig,
   mimoTts: MimoTtsConfig,
   kokoroModel: z2.union([z2.const("int8"), z2.const("fp32")]).default("int8"),
   allowLan: z2.boolean().default(false),
   asrReplacements: z2.array(AsrReplacementSchema).default([]),
   allowCustomModelHost: z2.boolean().default(false),
-  voice: z2.string().default("zh-CN-XiaoxiaoNeural"),
+  voice: z2.string().default(VOICE_SETTINGS_DEFAULTS.voice),
   // I3（Issue #15 审查 Important）：数值旋钮补 min/max，与 VoiceSettingsValue schema
   // （createVoiceSettingsSchema）逐字段一致。早年 Config 层是裸 z.number()——cordis.patch.yml
   // 手滑写 rate:5 会得到五倍速朗读、silenceMs:10 会把每句话按音节碎切，且没有任何一层会拦。
@@ -5209,7 +5265,7 @@ var Config = z2.object({
   autoSend: z2.boolean().default(true),
   autoResume: z2.boolean().default(false),
   mode: z2.union([z2.const("toggle"), z2.const("hold"), z2.const("once")]).default("toggle"),
-  readAloud: z2.union([z2.const("voice"), z2.const("always"), z2.const("off")]).default("voice"),
+  readAloud: z2.union([z2.const("tool"), z2.const("voice"), z2.const("always"), z2.const("off")]).default(VOICE_SETTINGS_DEFAULTS.readAloud),
   showCaptions: z2.boolean().default(true),
   showStatusBar: z2.boolean().default(true),
   bargeInMode: z2.union([z2.const("auto"), z2.const("manual"), z2.const("detect")]).default("detect"),
@@ -5234,9 +5290,6 @@ var Config = z2.object({
   // I3 + M7（zod 界）：500-3000ms，与 settings schema 一致。
   yieldMs: z2.number().min(500).max(3e3).default(1500)
 });
-function displayOf(v) {
-  return { readAloud: v.readAloud, showCaptions: v.showCaptions, showStatusBar: v.showStatusBar };
-}
 function voiceSettingsFromConfig(config) {
   const {
     ttsEngine,
@@ -5316,10 +5369,14 @@ function apply(ctx, config) {
   let focusedSessionId = null;
   let focusedTabId = null;
   let activeTabId = null;
+  let lastVoiceSessionEndedByTool = null;
   let activeVoiceLang = "zh";
   let ownerYieldTimer = null;
   const readMuted = /* @__PURE__ */ new Map();
   const turnOfSession = /* @__PURE__ */ new Map();
+  const interruptedSpeech = /* @__PURE__ */ new Map();
+  const queuedSpeech = /* @__PURE__ */ new Map();
+  const playbackContexts = /* @__PURE__ */ new Map();
   const tapInFlight = /* @__PURE__ */ new Set();
   const turnStates = /* @__PURE__ */ new Map();
   const setTurn = (sessionId, state, turn) => {
@@ -5329,6 +5386,8 @@ function apply(ctx, config) {
   };
   const turnGen = /* @__PURE__ */ new Map();
   const dropTurnTables = (sessionId) => {
+    interruptedSpeech.delete(sessionId);
+    queuedSpeech.delete(sessionId);
     turnStates.delete(sessionId);
     turnGen.delete(sessionId);
     readMuted.delete(sessionId);
@@ -5619,6 +5678,57 @@ function apply(ctx, config) {
   const unsubscribe = queue.subscribe((frame) => broadcast("audio", frame));
   ctx.effect(() => unsubscribe);
   ctx.effect(() => () => void queue.close());
+  const voiceIsActive = (sessionId) => config.enabled && sessionId === activeVoiceSession;
+  const toolRuntime = ctx.tools;
+  const tools = typeof toolRuntime?.resolve === "function" ? toolRuntime : void 0;
+  const currentReadAloud = () => !tools && vset.readAloud === "tool" ? "voice" : vset.readAloud;
+  const displaySettings = () => ({
+    readAloud: currentReadAloud(),
+    showCaptions: vset.showCaptions,
+    showStatusBar: vset.showStatusBar
+  });
+  const speakIsActive = (sessionId) => voiceIsActive(sessionId) && currentReadAloud() === "tool";
+  const speakTool = {
+    name: "speak",
+    description: "Queue a short spoken message for the user in the active voice conversation. Call only when you choose to say something aloud. Work can continue while the audio plays.",
+    parameters: { text: { type: "string", required: true, description: "The exact short, conversational text to speak." } },
+    output: {
+      schema: { type: "string" },
+      render: (_args, value) => [{ type: "text", text: String(value) }]
+    },
+    async execute(args, exec) {
+      exec.signal.throwIfAborted();
+      const sessionId = exec.agent?.id;
+      if (!sessionId || !speakIsActive(sessionId)) return "Voice playback is not active.";
+      const interruption = interruptedSpeech.get(sessionId);
+      if (interruption && (Date.now() < interruption.waitForInputUntil || interruption.step !== void 0 && interruption.step === turnOfSession.get(sessionId))) {
+        return "Speech was interrupted in this step. Continue with the user\u2019s latest input before speaking again.";
+      }
+      const text = args?.text;
+      if (typeof text !== "string" || !text.trim() || text.length > 1e3) {
+        throw new Error("speak requires between 1 and 1000 characters of spoken text");
+      }
+      const segmenter = new SentenceSegmenter();
+      const sentences = [...segmenter.feed(text.trim()), ...segmenter.flush()].map((text2) => ({ text: text2 }));
+      if (!sentences.length) throw new Error("speak requires text that can be read aloud");
+      const calls = queuedSpeech.get(sessionId) ?? [];
+      calls.push({ callId: exec.callId, sentences });
+      if (calls.length > 24) calls.shift();
+      queuedSpeech.set(sessionId, calls);
+      for (const sentence of sentences) {
+        queue.enqueue(sessionId, sentence.text, (id) => {
+          sentence.id = id;
+        });
+      }
+      return "Speech queued for playback.";
+    }
+  };
+  tools?.register(speakTool, { when: ({ agent }) => speakIsActive(agent.id) });
+  ctx.get?.("systemPrompt")?.context?.({
+    name: "voice-mode:playback-interruption",
+    order: 130,
+    text: ({ agent }) => agent ? playbackContexts.get(agent.id) ?? "" : ""
+  });
   const checkRemoteConfig = (kind) => {
     if (kind === "mimo" && !((vset.mimoApiKey ?? "").trim() || config.mimoTts?.apiKey)) {
       console.warn("[dsh-voice-mode] tts engine is mimo but no key is configured (settings or mimoTts.apiKey): synthesis will fail (falls back to local if configured)");
@@ -5645,7 +5755,7 @@ function apply(ctx, config) {
       return;
     }
     vset = next;
-    broadcast("display", displayOf(next));
+    broadcast("display", displaySettings());
     const reason = engineRebuildReason(prev, next, engineKind, activeKokoroModel);
     if (reason === "engine-switch") {
       engineKind = next.ttsEngine;
@@ -5697,24 +5807,53 @@ function apply(ctx, config) {
   const currentEngine = () => engineKind;
   checkRemoteConfig(engineKind);
   const yieldActiveSession = (expectedSid) => {
-    ownerYieldTimer = null;
     const sid = activeVoiceSession;
     if (!sid) return;
     if (expectedSid !== void 0 && expectedSid !== sid) return;
+    if (ownerYieldTimer) {
+      clearTimeout(ownerYieldTimer);
+      ownerYieldTimer = null;
+    }
     activeVoiceSession = null;
     activeTabId = null;
     queue.cancel(sid);
     asr.reset(sid);
     clearTurnState(sid);
-    broadcast("mode", { active: null, ownerTabId: activeTabId });
+    broadcast("mode", { active: null, ownerTabId: null });
   };
+  tools?.register({
+    name: "end_voice_session",
+    description: "End the active voice conversation when the user asks to hang up or stop voice mode. Stop microphone capture and playback. The chat and its running jobs remain available.",
+    parameters: {},
+    output: speakTool.output,
+    async execute(_args, exec) {
+      exec.signal.throwIfAborted();
+      const sessionId = exec.agent?.id;
+      if (!sessionId || !voiceIsActive(sessionId)) return "Voice mode is already inactive.";
+      if (enteringToggles.has(sessionId)) toggleGen++;
+      lastVoiceSessionEndedByTool = sessionId;
+      const turn = turnOfSession.get(sessionId)?.turn ?? null;
+      yieldActiveSession(sessionId);
+      if (currentReadAloud() === "always" && focusedSessionId === sessionId) {
+        readMuted.set(sessionId, { turn, streams: 0 });
+      }
+      return "Voice mode ended. Microphone capture and speech playback have been closed for this voice session.";
+    }
+  }, { when: ({ agent }) => voiceIsActive(agent.id) });
   ctx.on("system-prompt/assemble", (assembly, context, next) => {
-    if (!config.enabled || !vset.spokenFormat) return next();
     const agentId = context.agent?.id;
-    if (agentId !== void 0 && agentId === activeVoiceSession) {
+    if (agentId === void 0 || !voiceIsActive(agentId)) return next();
+    const readAloud = currentReadAloud();
+    const useSpeechTool = readAloud === "tool";
+    const sections = [];
+    if (useSpeechTool || readAloud !== "off" && vset.spokenFormat) {
+      sections.push(spokenPrompt(activeVoiceLang, useSpeechTool));
+    }
+    if (tools) sections.push(endVoicePrompt(activeVoiceLang));
+    if (sections.length > 0) {
       const spokenSection = {
         name: VOICE_SPOKEN_SECTION,
-        text: spokenPrompt(activeVoiceLang),
+        text: sections.join("\n"),
         order: VOICE_SPOKEN_SECTION_ORDER
       };
       assembly.sections.push(spokenSection);
@@ -5725,7 +5864,8 @@ function apply(ctx, config) {
     const rawSessionId = options.sessionId;
     if (!config.enabled || rawSessionId === void 0 || options.purpose !== void 0) return next();
     const sessionId = rawSessionId;
-    const alwaysRead = vset.readAloud === "always" && focusedSessionId === sessionId && activeVoiceSession === null;
+    const readAloud = currentReadAloud();
+    const alwaysRead = readAloud === "always" && focusedSessionId === sessionId && activeVoiceSession === null;
     if (activeVoiceSession !== sessionId && !alwaysRead) return next();
     const gen = (turnGen.get(sessionId) ?? 0) + 1;
     turnGen.set(sessionId, gen);
@@ -5757,15 +5897,18 @@ function apply(ctx, config) {
         if ((turnGen.get(sessionId) ?? 0) !== gen) return;
         setTurn(sessionId, state, turn);
       },
-      vset.readAloud !== "off",
-      () => readMuted.has(sessionId) || turnGen.get(sessionId) !== gen
+      readAloud === "voice" || readAloud === "always",
+      () => currentReadAloud() === "tool" || currentReadAloud() === "off" || readMuted.has(sessionId) || turnGen.get(sessionId) !== gen
     );
   });
   ctx.on("agent/turn-stopping", ({ agent }) => queue.noteTurnEnd(agent.id));
   ctx.on("agent/error", ({ agent }) => queue.noteTurnEnd(agent.id));
-  ctx.on("agent/pre-step", ({ agent, turn, step }, next) => {
+  ctx.on("agent/pre-step", ({ agent, turn, step, messages }, next) => {
     const sid = agent.id;
     if (sid === activeVoiceSession || sid === focusedSessionId) turnOfSession.set(sid, { turn, step });
+    const hasUserInput = messages?.some(({ source }) => source?.kind === "user");
+    if (hasUserInput || messages === void 0) interruptedSpeech.delete(sid);
+    if (hasUserInput && readMuted.get(sid)?.resumeOnUser) readMuted.delete(sid);
     return next();
   });
   const base = BASE_PATH;
@@ -5816,7 +5959,7 @@ function apply(ctx, config) {
           autoSend: vset.autoSend,
           autoResume: vset.autoResume,
           mode: vset.mode,
-          readAloud: vset.readAloud,
+          readAloud: currentReadAloud(),
           // 2026-11-20 UX：进模式前即可判断「云朗读缺 Key」，客户端据此常驻提示。
           ttsNeedsKey: keyState.keyRequired,
           ttsKeyPresent: keyState.keyPresent,
@@ -5964,11 +6107,13 @@ function apply(ctx, config) {
           let on;
           let tabId;
           let langRaw;
+          let recover = false;
           try {
             const parsed = JSON.parse(body || "{}");
             langRaw = parsed.lang;
             sessionId = parsed.sessionId;
             on = parsed.on;
+            recover = parsed.recover === true;
             tabId = typeof parsed.tabId === "string" && parsed.tabId.length <= 64 ? parsed.tabId : void 0;
           } catch {
           }
@@ -5982,6 +6127,10 @@ function apply(ctx, config) {
           }
           if (typeof on !== "boolean") {
             respondJson2(res, 400, { code: "bad_request", error: "invalid on" });
+            return;
+          }
+          if (on && recover && sessionId === lastVoiceSessionEndedByTool) {
+            respondJson2(res, 200, { active: activeVoiceSession, stale: true });
             return;
           }
           if (on === true && !limiter.hit(`toggle:${sessionId}`, 2, 2e3)) {
@@ -6008,6 +6157,7 @@ function apply(ctx, config) {
             }
             asr.reset(sessionId);
             queue.cancel(sessionId);
+            if (lastVoiceSessionEndedByTool === sessionId) lastVoiceSessionEndedByTool = null;
             const previous = activeVoiceSession;
             activeVoiceSession = sessionId;
             activeVoiceLang = normalizePromptLang(langRaw);
@@ -6024,18 +6174,7 @@ function apply(ctx, config) {
             broadcast("mode", { active: activeVoiceSession, ownerTabId: activeTabId });
           } else {
             if (activeVoiceSession === sessionId || enteringToggles.has(sessionId)) toggleGen++;
-            if (activeVoiceSession === sessionId) {
-              activeVoiceSession = null;
-              activeTabId = null;
-              if (ownerYieldTimer) {
-                clearTimeout(ownerYieldTimer);
-                ownerYieldTimer = null;
-              }
-              queue.cancel(sessionId);
-              asr.reset(sessionId);
-              clearTurnState(sessionId);
-              broadcast("mode", { active: null, ownerTabId: null });
-            }
+            yieldActiveSession(sessionId);
           }
           respondJson2(res, 200, { active: activeVoiceSession });
         });
@@ -6143,7 +6282,7 @@ function apply(ctx, config) {
             respondJson2(res, 400, { code: "bad_request", error: "invalid json" });
             return;
           }
-          const dirs = engine === "kokoro" ? [kokoroModelDir("int8"), kokoroModelDir("fp32")].map((d) => join5(config.cacheDir, d)) : [join5(config.cacheDir, TTS_MODEL_REPO)];
+          const dirs = engine === "kokoro" ? [kokoroModelDir("int8"), kokoroModelDir("fp32")].map((d) => join6(config.cacheDir, d)) : [join6(config.cacheDir, TTS_MODEL_REPO)];
           void Promise.all(dirs.map((dir) => rm(dir, { recursive: true, force: true }))).then(() => {
             if (engineKind === engine) {
               queue.setEngine(makeEngine(engine));
@@ -6281,12 +6420,16 @@ function apply(ctx, config) {
         collectBody(req, res, MAX_JSON_BODY, (body) => {
           let sessionId;
           let keepAsr = false;
+          let requestId;
+          let playback;
           let isInterrupt = false;
           try {
             const parsed = JSON.parse(body || "{}");
             sessionId = parsed.sessionId;
             keepAsr = parsed.keepAsr === true;
+            if (typeof parsed.requestId === "string" && parsed.requestId.length <= 128) requestId = parsed.requestId;
             isInterrupt = parsed.reason === "interrupt";
+            playback = readPlaybackPosition(parsed.playback);
           } catch {
           }
           if (sessionId && (sessionId === activeVoiceSession || sessionId === focusedSessionId)) {
@@ -6294,10 +6437,35 @@ function apply(ctx, config) {
               respondJson2(res, 429, { code: "rate_limited", error: "rate limited" });
               return;
             }
-            queue.cancel(sessionId);
-            if (isInterrupt) queue.abandonTurn(sessionId);
-            readMuted.set(sessionId, { turn: turnOfSession.get(sessionId)?.turn ?? null, streams: 0 });
+            const through = queue.cancel(sessionId);
+            const readAloud = currentReadAloud();
+            if (isInterrupt && readAloud !== "tool") queue.abandonTurn(sessionId);
+            const step = turnOfSession.get(sessionId);
+            if (readAloud === "tool") {
+              const calls = queuedSpeech.get(sessionId);
+              queuedSpeech.delete(sessionId);
+              if (calls && playback && sessionId === activeVoiceSession && activeTabId && requestId?.startsWith(`${activeTabId}:`)) {
+                const report = describeInterruptedSpeech(calls, playback);
+                if (report) {
+                  playbackContexts.delete(sessionId);
+                  playbackContexts.set(sessionId, report);
+                  if (playbackContexts.size > 16) {
+                    const oldest = playbackContexts.keys().next();
+                    if (!oldest.done) playbackContexts.delete(oldest.value);
+                  }
+                }
+              }
+              interruptedSpeech.set(sessionId, {
+                step,
+                waitForInputUntil: isInterrupt ? Date.now() + VOICE_INTERRUPTION_TIMEOUT_MS : 0
+              });
+            } else {
+              readMuted.set(sessionId, { turn: step?.turn ?? null, streams: 0, resumeOnUser: isInterrupt });
+            }
             if (!keepAsr && sessionId === activeVoiceSession) asr.reset(sessionId);
+            if (requestId !== void 0) broadcast("audio-cutoff", { sessionId, requestId, through });
+            respondJson2(res, 200, { ok: true, through });
+            return;
           }
           respondJson2(res, 200, { ok: true });
         });
@@ -6529,7 +6697,7 @@ data: ${JSON.stringify(payload)}
         }
         send("mode", { active: activeVoiceSession, ownerTabId: activeTabId });
         send("focus", { sessionId: focusedSessionId, tabId: focusedTabId });
-        send("display", displayOf(vset));
+        send("display", displaySettings());
         heartbeat = setInterval(() => {
           try {
             res.write(": hb\n");

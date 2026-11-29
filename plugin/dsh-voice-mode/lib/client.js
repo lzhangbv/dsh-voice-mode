@@ -2263,6 +2263,9 @@ var zh = {
   micDenied: "\u9EA6\u514B\u98CE\u88AB\u62D2\u7EDD\uFF1A\u8BF7\u5728\u6D4F\u89C8\u5668\u5730\u5740\u680F\u5141\u8BB8\u9EA6\u514B\u98CE\u6743\u9650",
   micBusy: "\u9EA6\u514B\u98CE\u88AB\u5176\u4ED6\u7A0B\u5E8F\u5360\u7528\uFF1A\u8BF7\u5173\u95ED\u5360\u7528\u7A0B\u5E8F\u540E\u91CD\u8BD5",
   micUnavailable: "\u9EA6\u514B\u98CE\u4E0D\u53EF\u7528",
+  muteMic: "\u9759\u97F3\u9EA6\u514B\u98CE",
+  unmuteMic: "\u89E3\u9664\u9759\u97F3",
+  micMuted: "\u9EA6\u514B\u98CE\u5DF2\u9759\u97F3",
   recognizing: "\u8BC6\u522B\u4E2D\u2026",
   // UX-I1 联动态：纠错在途 / 纠错放弃回退 / 附和词忽略 / 语音按钮态文案。
   correctFixing: "\u7EA0\u9519\u4E2D\u2026",
@@ -2541,10 +2544,11 @@ var zh = {
   modeOnce: "\u8BF4\u5B8C\u5C31\u5173",
   stopReading: "\u505C\u6B62\u6717\u8BFB",
   readAloudLabel: "\u6717\u8BFB\u56DE\u590D",
+  readAloudTool: "\u7531 Agent \u6309\u9700\u5F00\u53E3",
   readAloudVoice: "\u8BED\u97F3\u6A21\u5F0F",
   readAloudAlways: "\u603B\u662F",
   readAloudOff: "\u5173\u95ED",
-  descReadAloud: "\u8BED\u97F3\u6A21\u5F0F=\u53EA\u5728\u8BED\u97F3\u6A21\u5F0F\u91CC\u6717\u8BFB\uFF08\u9ED8\u8BA4\uFF09\uFF1B\u603B\u662F=\u5F53\u524D\u4F1A\u8BDD\u7684\u6BCF\u6761\u56DE\u590D\u90FD\u6717\u8BFB\uFF08\u542B\u6253\u5B57\u53D1\u9001\u7684\uFF09\uFF1B\u5173\u95ED=\u4ECE\u4E0D\u6717\u8BFB",
+  descReadAloud: "\u6309\u9700\u5F00\u53E3\uFF1A\u7531 Agent \u8C03\u7528\u8BED\u97F3\u5DE5\u5177\uFF08\u9ED8\u8BA4\uFF0C\u65E7\u7248 Harness \u81EA\u52A8\u56DE\u9000\u5230\u8BED\u97F3\u6A21\u5F0F\uFF09\u3002\u8BED\u97F3\u6A21\u5F0F\uFF1A\u81EA\u52A8\u6717\u8BFB\u8BED\u97F3\u4F1A\u8BDD\u7684\u56DE\u590D\u3002\u603B\u662F\uFF1A\u6717\u8BFB\u5F53\u524D\u4F1A\u8BDD\u7684\u6240\u6709\u56DE\u590D\u3002\u5173\u95ED\uFF1A\u9759\u97F3\u3002",
   showCaptionsLabel: "\u5B57\u5E55\u6D6E\u5C42",
   descShowCaptions: "\u6717\u8BFB\u65F6\u5728\u53F3\u4E0B\u89D2\u663E\u793A\u5F53\u524D\u53E5\u5B50\u7684\u5B57\u5E55\u6D6E\u5C42",
   showStatusBarLabel: "\u72B6\u6001\u6761",
@@ -2711,6 +2715,9 @@ var en = {
   releaseToSend: "Release to send",
   entering: "Entering\u2026",
   voiceBtn: "Voice",
+  muteMic: "Mute microphone",
+  unmuteMic: "Unmute",
+  micMuted: "Microphone muted",
   ariaActive: "Voice mode active",
   ariaEnter: "Enter voice mode",
   ariaPendingCancelHint: "activate again to cancel",
@@ -2975,10 +2982,11 @@ var en = {
   modeOnce: "One-shot",
   stopReading: "Stop reading",
   readAloudLabel: "Read replies",
+  readAloudTool: "Speak when the agent chooses",
   readAloudVoice: "Voice mode",
   readAloudAlways: "Always",
   readAloudOff: "Off",
-  descReadAloud: "Voice mode = read replies only in voice mode (default); Always = read every reply in the current session, typed ones included; Off = never read aloud",
+  descReadAloud: "On demand: the agent chooses when to speak (default; falls back to Voice mode on older Harness versions). Voice mode: automatically read replies during a voice conversation. Always: read every reply in the current session. Off: mute speech.",
   showCaptionsLabel: "Caption overlay",
   descShowCaptions: "Show a floating caption of the current sentence while reading aloud",
   showStatusBarLabel: "Status bar",
@@ -3290,7 +3298,13 @@ function applyTurnEvent(o) {
   };
 }
 function cancelPayload(o) {
-  return JSON.stringify({ sessionId: o.sessionId, keepAsr: o.keepAsr, reason: o.reason });
+  return JSON.stringify({
+    sessionId: o.sessionId,
+    keepAsr: o.keepAsr,
+    reason: o.reason,
+    requestId: o.requestId,
+    playback: o.playback
+  });
 }
 function auxClickPending(button, opts) {
   return button === 0 && opts.mac && opts.ctrlKey;
@@ -3514,6 +3528,9 @@ function setRuntimeBoot(boot) {
 function getRuntimeBoot() {
   return runtimeBoot;
 }
+
+// src/speech-playback.ts
+var MAX_PLAYBACK_SENTENCES = 512;
 
 // src/settings-form.tsx
 var React = __toESM(require("react"), 1);
@@ -6825,8 +6842,9 @@ function VoiceSettingsCard({
             {
               score: scope,
               field: "readAloud",
-              value: value.readAloud ?? "voice",
+              value: value.readAloud ?? "tool",
               options: [
+                { v: "tool", label: t("readAloudTool") },
                 { v: "voice", label: t("readAloudVoice") },
                 { v: "always", label: t("readAloudAlways") },
                 { v: "off", label: t("readAloudOff") }
@@ -7285,7 +7303,7 @@ function telemetryDeltas(tel) {
   }
   return out;
 }
-var BUILD_TAG = "c564e21";
+var BUILD_TAG = "594b673";
 var TELEMETRY_FLAG = "dsh-voice-mode.telemetry";
 var telemetryEnabled = (() => {
   try {
@@ -7332,7 +7350,7 @@ var WAVE_BARS = 14;
 var BASE_PATH2 = "/voice-mode";
 function displaySettings(c) {
   return {
-    readAloud: c.readAloud === "always" || c.readAloud === "off" ? c.readAloud : "voice",
+    readAloud: c.readAloud ?? "tool",
     showCaptions: c.showCaptions !== false,
     showStatusBar: c.showStatusBar !== false
   };
@@ -7378,6 +7396,12 @@ function parseShortcut(s) {
   if (!mods.ctrl && !mods.shift && !mods.alt && !mods.meta) return null;
   return { ...mods, key };
 }
+var speechModeLabels = {
+  tool: "readAloudTool",
+  voice: "readAloudVoice",
+  always: "readAloudAlways",
+  off: "readAloudOff"
+};
 var AUTO_RESUME_HINT_KEY = "dshvm-autoresume-hint-seen";
 var FIRST_USE_HINT_KEY = "dshvm-first-use-hint-seen";
 function getLastVoiceSession() {
@@ -7556,8 +7580,34 @@ function createAudioEngine(setUi, onPlayed, onPlaybackRef, onAllPlayed) {
   let levelBuf = null;
   let nextEndAt = 0;
   const activeSrcs = /* @__PURE__ */ new Set();
+  const scheduledAudio = /* @__PURE__ */ new Map();
+  const completedAudio = /* @__PURE__ */ new Map();
+  let fallbackFrame = null;
   let decoding = false;
   const captionQueue = [];
+  const noteCompleted = (seq, sessionId) => {
+    completedAudio.set(seq, sessionId);
+    if (completedAudio.size > MAX_PLAYBACK_SENTENCES) {
+      const oldest = completedAudio.keys().next();
+      if (!oldest.done) completedAudio.delete(oldest.value);
+    }
+  };
+  const acknowledgeOutput = () => {
+    if (!ctx) return 0;
+    let time = ctx.currentTime - (ctx.outputLatency ?? 0) - (ctx.baseLatency ?? 0);
+    try {
+      const output = ctx.getOutputTimestamp?.();
+      if (output?.performanceTime && typeof output.contextTime === "number") time = output.contextTime;
+    } catch {
+    }
+    for (const [seq, { sessionId, end }] of scheduledAudio) {
+      if (end <= time) {
+        noteCompleted(seq, sessionId);
+        scheduledAudio.delete(seq);
+      }
+    }
+    return time;
+  };
   const warm = () => {
     if (ctx) {
       void ctx.resume?.();
@@ -7592,6 +7642,7 @@ function createAudioEngine(setUi, onPlayed, onPlaybackRef, onAllPlayed) {
       return;
     }
     fallbackBusy = true;
+    fallbackFrame = frame;
     const myGen = ++fallbackGen;
     revokeFallbackUrl();
     const blobMime = typeof frame.mime === "string" && frame.mime.toLowerCase().startsWith("audio/") ? frame.mime : "audio/mpeg";
@@ -7602,6 +7653,7 @@ function createAudioEngine(setUi, onPlayed, onPlaybackRef, onAllPlayed) {
       if (myGen !== fallbackGen) return;
       revokeFallbackUrl();
       fallbackBusy = false;
+      fallbackFrame = null;
       if (!fallback && ctx) {
         if (pending.length > 0) drainPending();
         else {
@@ -7610,7 +7662,11 @@ function createAudioEngine(setUi, onPlayed, onPlaybackRef, onAllPlayed) {
         }
       } else playFallback();
     };
-    fallbackAudio.onended = next;
+    fallbackAudio.onended = () => {
+      if (myGen !== fallbackGen) return;
+      noteCompleted(frame.seq, frame.sessionId);
+      next();
+    };
     fallbackAudio.onerror = next;
     fallbackAudio.onplaying = () => {
       try {
@@ -7663,6 +7719,8 @@ function createAudioEngine(setUi, onPlayed, onPlaybackRef, onAllPlayed) {
           };
           src.start(at);
           nextEndAt = at + buf.duration;
+          acknowledgeOutput();
+          scheduledAudio.set(frame.seq, { sessionId: frame.sessionId, start: at, end: nextEndAt });
           try {
             const outLat = ctx.outputLatency ?? 0;
             const wallMs = performance.now() + (at + outLat - ctx.currentTime) * 1e3;
@@ -7678,6 +7736,8 @@ function createAudioEngine(setUi, onPlayed, onPlaybackRef, onAllPlayed) {
           fixtureRecorder.mark("tts-sentence", frame.text);
         }
       } catch {
+        acknowledgeOutput();
+        scheduledAudio.clear();
         for (const src of activeSrcs) {
           src.onended = null;
           try {
@@ -7706,10 +7766,22 @@ function createAudioEngine(setUi, onPlayed, onPlaybackRef, onAllPlayed) {
       pending.push(frame);
       drainPending();
     },
+    playbackPosition(sessionId) {
+      const time = acknowledgeOutput();
+      const playing = [...scheduledAudio].find(
+        ([, entry]) => entry.sessionId === sessionId && entry.start < time && time < entry.end
+      );
+      const partial = playing?.[0] ?? (fallbackFrame?.sessionId === sessionId && !fallbackAudio.paused && fallbackAudio.currentTime > 0 ? fallbackFrame.seq : void 0);
+      const completed = [...completedAudio].filter(([, sid]) => sid === sessionId).map(([seq]) => seq);
+      return { completed, partial };
+    },
     skip() {
+      acknowledgeOutput();
+      scheduledAudio.clear();
       pending.length = 0;
       fallbackGen++;
       fallbackBusy = false;
+      fallbackFrame = null;
       revokeFallbackUrl();
       nextEndAt = 0;
       fallbackAudio.onended = null;
@@ -7793,7 +7865,7 @@ function createVoiceBus(basePath = BASE_PATH2, ctx) {
     autoSend: true,
     autoResume: false,
     mode: "toggle",
-    readAloud: "voice",
+    readAloud: "tool",
     showCaptions: true,
     showStatusBar: true,
     // 批 7O（ADR-0006）：默认 detect（与 src/index.ts VOICE_SETTINGS_DEFAULTS 对齐）。
@@ -7827,6 +7899,7 @@ function createVoiceBus(basePath = BASE_PATH2, ctx) {
   };
   const ui = {
     state: "idle",
+    micMuted: false,
     partial: "",
     levels: [],
     botLevels: [],
@@ -8132,6 +8205,13 @@ function createVoiceBus(basePath = BASE_PATH2, ctx) {
       } catch {
       }
     });
+    source.addEventListener("audio-cutoff", (e) => {
+      try {
+        const { sessionId, requestId, through } = JSON.parse(e.data);
+        acceptAudioCutoff(sessionId, requestId, through);
+      } catch {
+      }
+    });
     source.addEventListener("turn", (e) => {
       try {
         const ev = JSON.parse(e.data);
@@ -8280,6 +8360,36 @@ function createVoiceBus(basePath = BASE_PATH2, ctx) {
   };
   connect();
   const rejectSeqUpTo = /* @__PURE__ */ new Map();
+  const pendingAudioCutoffs = /* @__PURE__ */ new Map();
+  let nextCutoffRequest = 0;
+  const acceptAudioCutoff = (sessionId, requestId, through) => {
+    if (pendingAudioCutoffs.get(sessionId) !== requestId) return;
+    if (typeof through === "number" && Number.isSafeInteger(through)) {
+      rejectSeqUpTo.set(sessionId, Math.max(rejectSeqUpTo.get(sessionId) ?? -1, through));
+    }
+    pendingAudioCutoffs.delete(sessionId);
+  };
+  const cancelSpeech = async (sessionId, keepAsr, reason) => {
+    const requestId = `${TAB_ID}:${++nextCutoffRequest}`;
+    const playback = (ui.boot.readAloud ?? "tool") === "tool" && sessionId === activeSessionId ? engine.playbackPosition(sessionId) : void 0;
+    pendingAudioCutoffs.set(sessionId, requestId);
+    doSkipAudio(sessionId);
+    try {
+      const response = await fetch(`${location.origin}${basePath}/cancel`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: cancelPayload({ sessionId, keepAsr, reason, requestId, playback }),
+        signal: AbortSignal.timeout(3e3)
+      });
+      if (response.ok) {
+        const { through } = await response.json();
+        acceptAudioCutoff(sessionId, requestId, through);
+      }
+    } catch {
+    } finally {
+      acceptAudioCutoff(sessionId, requestId);
+    }
+  };
   const stopUntilRun = /* @__PURE__ */ new Set();
   const toolPending = /* @__PURE__ */ new Set();
   const currentTurn = /* @__PURE__ */ new Map();
@@ -8289,11 +8399,12 @@ function createVoiceBus(basePath = BASE_PATH2, ctx) {
   let curBytes = 0;
   let curChunkCount = 0;
   audioListeners.add((frame) => {
+    if (pendingAudioCutoffs.has(frame.sessionId)) return;
     if (frame.sessionId === activeSessionId && ui.ttsDrained) {
       ui.ttsDrained = false;
       notify();
     }
-    const readAloud = ui.boot.readAloud ?? "voice";
+    const readAloud = ui.boot.readAloud ?? "tool";
     if (readAloud === "off") return;
     const alwaysHere = readAloud === "always" && frame.sessionId === focusedSessionId && focusOwnerTab === TAB_ID && !(voiceActive === frame.sessionId && voiceOwnerTab !== null && voiceOwnerTab !== TAB_ID);
     if (frame.sessionId !== activeSessionId && !alwaysHere) return;
@@ -8442,13 +8553,13 @@ function createVoiceBus(basePath = BASE_PATH2, ctx) {
       if (voiceOwnerTab !== null && voiceOwnerTab !== TAB_ID) return true;
       return false;
     },
-    async enter(sessionId) {
+    async enter(sessionId, recover) {
       engine.resetFallback();
       try {
         const res = await fetch(`${location.origin}${basePath}/toggle`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ sessionId, on: true, tabId: TAB_ID, lang: activeLocale() }),
+          body: JSON.stringify({ sessionId, on: true, tabId: TAB_ID, lang: activeLocale(), recover }),
           signal: AbortSignal.timeout(TOGGLE_TIMEOUT_MS)
           // I-7：宿主无响应不再让按钮永久 pending
         });
@@ -8523,11 +8634,8 @@ function createVoiceBus(basePath = BASE_PATH2, ctx) {
     unduckAudio() {
       engine.unduck();
     },
-    cancelTurn(sessionId) {
-      try {
-        ctx?.sessions?.binding?.(sessionId)?.session.cancel?.();
-      } catch {
-      }
+    interruptSpeech(sessionId, keepAsr) {
+      return cancelSpeech(sessionId, keepAsr, "interrupt");
     },
     steerSubmit(sessionId, text) {
       try {
@@ -8569,20 +8677,16 @@ function createVoiceBus(basePath = BASE_PATH2, ctx) {
     },
     stopReading(untilNextRun = false) {
       const sid = activeSessionId ?? focusedSessionId;
-      doSkipAudio(sid);
-      if (!sid) return;
-      rejectSeqUpTo.set(sid, STOP_READING_LINE);
-      if (untilNextRun) stopUntilRun.add(sid);
-      else stopUntilRun.delete(sid);
-      void fetch(`${location.origin}${basePath}/cancel`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        // reason=stop-reading：host 据此**不**动回合闸门（否则「停止朗读」后的排空分支
-        // 会补发 tts-idle → mode:once 提前退出，R15 Important-1 回归）。
-        body: cancelPayload({ sessionId: sid, keepAsr: true, reason: "stop-reading" }),
-        signal: AbortSignal.timeout(3e3)
-      }).catch(() => {
-      });
+      if (!sid) {
+        doSkipAudio();
+        return;
+      }
+      if (ui.boot.readAloud !== "tool") {
+        rejectSeqUpTo.set(sid, STOP_READING_LINE);
+        if (untilNextRun) stopUntilRun.add(sid);
+        else stopUntilRun.delete(sid);
+      }
+      void cancelSpeech(sid, true, "stop-reading");
     },
     dispose() {
       if (noticeTimer) {
@@ -8662,6 +8766,7 @@ html.dshvm-holding, html.dshvm-holding * {
 .dshvm-mic svg { display: block; }
 .dshvm-mic[data-state="pending"] { --c: var(--dsw-alias-state-business-primary, #58a6ff); }
 .dshvm-mic[data-state="on"] { --c: var(--dsw-alias-state-success-primary, #2ea043); }
+.dshvm-mic[data-state="muted"] { --c: var(--dsw-alias-label-tertiary, #8b949e); }
 .dshvm-mic[data-state="hold"] { --c: var(--dsw-alias-state-business-primary, #58a6ff); }
 .dshvm-mic[data-state="holding"] { --c: var(--dsw-alias-state-error-primary, #f85149); }
 .dshvm-mic[data-state="reading"] { --c: var(--dsw-alias-state-business-primary, #58a6ff); }
@@ -8681,6 +8786,17 @@ html.dshvm-holding, html.dshvm-holding * {
   background: var(--dsw-specific-input-major, transparent); font-size: 9.5px; line-height: 12px; color: var(--dsw-alias-label-tertiary, #8b949e);
   font-variant-numeric: tabular-nums; white-space: nowrap; pointer-events: none; }
 .dshvm-mic-group { display: inline-flex; align-items: center; gap: 2px; position: relative; flex: none; }
+.dshvm-mute {
+  flex: none; min-height: 30px; padding: 0 7px; border: 0; border-radius: 7px;
+  background: transparent; color: var(--dsw-alias-label-secondary, #8b949e); cursor: pointer;
+  font: inherit; font-size: 12px; white-space: nowrap;
+}
+.dshvm-mute:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(139,148,158,.14)); }
+.dshvm-mute:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary, #58a6ff); }
+.dshvm-mute[aria-pressed="true"] {
+  color: var(--dsw-alias-state-error-primary, #cf222e);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
 .dshvm-mic-more {
   display: none; width: 26px; height: 34px; padding: 0; border: none; border-radius: 999px;
   background: transparent; color: var(--dsw-alias-label-tertiary, #8b949e); cursor: pointer;
@@ -8834,7 +8950,7 @@ function MicMenu({
     });
   };
   const mode = v.mode === "hold" || v.mode === "once" ? v.mode : "toggle";
-  const read = v.readAloud === "always" || v.readAloud === "off" ? v.readAloud : "voice";
+  const read = v.readAloud ?? "tool";
   return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { ref: menuRef, className: "dshvm-menu", role: "menu", "aria-label": t("stateVoiceMode"), style: pos, children: [
     /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { role: "group", "aria-labelledby": modeGroupId, children: [
       /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { id: modeGroupId, className: "dshvm-menu-label", children: t("modeLabel") }),
@@ -8845,8 +8961,8 @@ function MicMenu({
     /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "dshvm-menu-sep", role: "separator" }),
     /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { role: "group", "aria-labelledby": readGroupId, children: [
       /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { id: readGroupId, className: "dshvm-menu-label", children: t("readAloudLabel") }),
-      ["voice", "always", "off"].map(
-        (m) => item("menuitemradio", read === m, t(m === "voice" ? "readAloudVoice" : m === "always" ? "readAloudAlways" : "readAloudOff"), () => set2("readAloud", m))
+      Object.keys(speechModeLabels).map(
+        (m) => item("menuitemradio", read === m, t(speechModeLabels[m]), () => set2("readAloud", m))
       )
     ] }),
     /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "dshvm-menu-sep", role: "separator" }),
@@ -8869,6 +8985,7 @@ function MicButton({
   const sidRef = (0, import_react3.useRef)(sessionId);
   const prevSidRef = (0, import_react3.useRef)(sessionId);
   const engineRef = (0, import_react3.useRef)(null);
+  const micResumeRef = (0, import_react3.useRef)(null);
   const micReadyRef = (0, import_react3.useRef)(false);
   const hostEnteredRef = (0, import_react3.useRef)(false);
   const enterEpochRef = (0, import_react3.useRef)(0);
@@ -8902,7 +9019,7 @@ function MicButton({
     autoSend: true,
     autoResume: false,
     mode: "toggle",
-    readAloud: "voice",
+    readAloud: "tool",
     showCaptions: true,
     showStatusBar: true,
     // 批 7O（ADR-0006）：bootNow 兜底默认与 VOICE_SETTINGS_DEFAULTS 对齐为 detect。
@@ -8923,12 +9040,13 @@ function MicButton({
     senseITN: true,
     senseVoice: true
   };
+  const hiddenPausesVoice = () => typeof document !== "undefined" && document.hidden && (bootNow().mode !== "toggle" || location.protocol !== "dsh-app:");
   useVoiceCss();
   const [, bumpUi] = (0, import_react3.useState)(0);
   const uiKeyRef = (0, import_react3.useRef)("");
   (0, import_react3.useEffect)(
     () => bus.subscribe(({ active, ui: u }) => {
-      const key = `${active}|${u.state}|${u.error ?? ""}|${u.notice ?? ""}|${u.mode}|${u.wakeWord}|${u.ttsNotice ?? ""}|${u.playing}|${u.turn}|${u.sseDown}|${u.idleWarn}|${u.isSpeech}|${u.boot?.showStatusBar}`;
+      const key = `${active}|${u.state}|${u.micMuted}|${u.error ?? ""}|${u.notice ?? ""}|${u.mode}|${u.wakeWord}|${u.ttsNotice ?? ""}|${u.playing}|${u.turn}|${u.sseDown}|${u.idleWarn}|${u.isSpeech}|${u.boot?.showStatusBar}`;
       if (key === uiKeyRef.current) return;
       uiKeyRef.current = key;
       bumpUi((t3) => t3 + 1);
@@ -8995,7 +9113,7 @@ function MicButton({
     playing: bus.ui.playing,
     turn: bus.ui.turn,
     running: runningRef.current,
-    hidden: document.hidden
+    hidden: hiddenPausesVoice()
   });
   const clearIdle = () => {
     if (idleTimerRef.current) {
@@ -9091,7 +9209,7 @@ function MicButton({
         hostEnteredRef.current = false;
         if (engine) void engine.stop();
         bus.resetTelemetry();
-        bus.setUi({ state: "idle", partial: "", levels: [], botLevels: [], error: null, model: null, ttsNotice: null, isSpeech: void 0 });
+        bus.setUi({ state: "idle", micMuted: false, partial: "", levels: [], botLevels: [], error: null, model: null, ttsNotice: null, isSpeech: void 0 });
       }
     });
   }, [bus]);
@@ -9214,6 +9332,7 @@ function MicButton({
     cancelAutoSend();
     autoSendTimerRef.current = setTimeout(() => {
       autoSendTimerRef.current = null;
+      if (bus.ui.micMuted) return;
       const eng = engineRef.current;
       if (eng && (eng.state === "speech" || eng.holding)) return;
       if (bus.ui.playing) return;
@@ -9315,7 +9434,7 @@ function MicButton({
       }
     }
     bus.resetTelemetry();
-    bus.setUi({ state: "idle", partial: "", levels: [], error: null, model: null, ttsNotice: null, isSpeech: void 0 });
+    bus.setUi({ state: "idle", micMuted: false, partial: "", levels: [], error: null, model: null, ttsNotice: null, isSpeech: void 0 });
     if (sid) await bus.exit(sid, reason === "typing");
   };
   const cancelPending = () => {
@@ -9439,34 +9558,20 @@ function MicButton({
         sessionId: sid
       });
       const hardBreak = async () => {
+        if (bus.ui.micMuted) return;
         const resumeOnce = (bootNow().mode === "once" || bootNow().mode === "hold") && onceRef.current !== null;
         if (resumeOnce) {
           clearOnce();
           resetIdle();
         }
-        bus.skipAudio();
-        bus.unduckAudio();
         cancelAutoSend();
         submitInFlightRef.current = false;
         correctCycleRef.current++;
         bus.setBackchannelHold(0);
-        if (runningRef.current && sidRef.current) {
-          bus.cancelTurn(sidRef.current);
-        }
-        const cancelP = fetch(`${location.origin}${BASE_PATH2}/cancel`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          // hold 按压中保留 host ASR 段（松手定稿续传前半句，防吃句）。
-          // reason=interrupt：host 据此可收口回合闸门（abandonTurn）——用户打断与
-          // 「停止朗读」靠它区分（两者 keepAsr 都可能是 true，载荷本身区分不了）。
-          body: cancelPayload({
-            sessionId: sidRef.current,
-            keepAsr: engineRef.current?.holding === true,
-            reason: "interrupt"
-          }),
-          signal: AbortSignal.timeout(3e3)
-        }).catch(() => {
-        });
+        const activeSession = sidRef.current;
+        const cancelP = activeSession ? bus.interruptSpeech(activeSession, bootNow().readAloud === "tool" || engineRef.current?.holding === true) : Promise.resolve();
+        if (!activeSession) bus.skipAudio();
+        bus.unduckAudio();
         if (resumeOnce) {
           const eng = engineRef.current;
           void eng?.start().then(() => {
@@ -9504,6 +9609,7 @@ function MicButton({
           // 判真实人声前沿；仅 AI 朗读中（bus.ui.playing）触发 hardBreak，
           // 防 TTS 回声被 VAD 误判为语音而自打断。
           onIsSpeech: (speech) => {
+            if (bus.ui.micMuted) return;
             fixtureRecorder.noteIsSpeech(speech);
             if (bargeInMode === "manual") return;
             if (!bus.ui.playing) {
@@ -9574,14 +9680,14 @@ function MicButton({
             bus.setUi({ isSpeech: speech, echoDelayMs: bus.echoDelayMs(), echoLevels: engineRef.current?.echoLevels() });
           },
           onSessionExpired: async () => {
-            if (localRef.current !== "on") return false;
+            if (localRef.current !== "on" || bus.ui.micMuted) return false;
             if (bus.isPreemptedByOther?.(sid)) return false;
             if (Date.now() - lastReenterAt < 2e3) return false;
             lastReenterAt = Date.now();
             bus.setUi({ error: t("sessionExpired") });
-            const reentered = await bus.enter(sid);
+            const reentered = await bus.enter(sid, true);
             if (!reentered.ok) {
-              bus.setUi({ error: t("sessionExpiredFail") });
+              if (localRef.current === "on") bus.setUi({ error: t("sessionExpiredFail") });
             } else {
               bus.setUi({ error: null });
             }
@@ -9657,12 +9763,13 @@ function MicButton({
         bus.setNotice(t(key));
       });
       engine.onLevel((l) => {
+        if (bus.ui.micMuted) return;
         const cur = bus.ui.levels;
         const next = cur.length < WAVE_BARS ? [...cur, l] : [...cur.slice(1), l];
         bus.setUi({ levels: next });
       });
       engine.onPartial((text) => {
-        if (engineRef.current !== engine || onceRef.current) return;
+        if (engineRef.current !== engine || onceRef.current || bus.ui.micMuted) return;
         bus.setUi({ partial: text });
         if (!text) return;
         if (submitInFlightRef.current) {
@@ -9683,7 +9790,7 @@ function MicButton({
         }
       });
       engine.onSegment((text, meta) => {
-        if (onceRef.current) return;
+        if (onceRef.current || bus.ui.micMuted) return;
         resetIdle();
         submitInFlightRef.current = false;
         bus.setUi({ partial: "" });
@@ -9727,7 +9834,7 @@ function MicButton({
             }
           }
         }
-        if (meta?.flushed || typeof document !== "undefined" && document.hidden) {
+        if (meta?.flushed || hiddenPausesVoice()) {
           cancelAutoSend();
           bus.setNotice(t("tabSwitchFlushedNotice"));
           return;
@@ -9743,7 +9850,7 @@ function MicButton({
         if (bootNow().autoSend === false && bootNow().mode !== "once") return;
         scheduleAutoSend();
       });
-      bus.setUi({ state: "idle", partial: "", levels: [], botLevels: [], error: null, model: null, ttsNotice: null });
+      bus.setUi({ state: "idle", micMuted: false, partial: "", levels: [], botLevels: [], error: null, model: null, ttsNotice: null });
       if (!mountedRef.current) {
         engineRef.current = null;
         void bus.exit(sid);
@@ -10003,12 +10110,13 @@ function MicButton({
         return;
       }
       const eng = engineRef.current;
-      if (e.key === "Control" && !e.shiftKey && !e.altKey && !e.metaKey && !e.repeat && eng && (!onceRef.current || bootNow().mode === "once")) {
+      if (e.key === "Control" && !e.shiftKey && !e.altKey && !e.metaKey && !e.repeat && eng && !bus.ui.micMuted && (!onceRef.current || bootNow().mode === "once")) {
         ctrlHoldStart = Date.now();
         otherKeyDuringCtrl = false;
         if (bootNow().mode === "hold") {
           ctrlTimer = setTimeout(() => {
             ctrlTimer = null;
+            if (bus.ui.micMuted) return;
             holdCtrlRef.current = true;
             setHolding(true);
             eng.beginHeld();
@@ -10037,7 +10145,7 @@ function MicButton({
     };
     const onKeyUp = (e) => {
       if (e.key !== "Control") return;
-      if (bootNow().mode !== "hold" && !manualHoldRef.current && !otherKeyDuringCtrl && ctrlHoldStart > 0 && Date.now() - ctrlHoldStart >= 250) {
+      if (bootNow().mode !== "hold" && !bus.ui.micMuted && !manualHoldRef.current && !otherKeyDuringCtrl && ctrlHoldStart > 0 && Date.now() - ctrlHoldStart >= 250) {
         engineRef.current?.forceSend();
       }
       cancelCtrl();
@@ -10066,7 +10174,7 @@ function MicButton({
       if (!target) return;
       if (!(target instanceof HTMLTextAreaElement || target.isContentEditable)) return;
       if (target.closest?.("[data-dshvm-settings]")) return;
-      if (localRef.current !== "on") return;
+      if (localRef.current !== "on" || bus.ui.micMuted) return;
       void exitModeRef.current("typing");
     };
     window.addEventListener("input", onInput, true);
@@ -10096,7 +10204,8 @@ function MicButton({
       escAtRef.current = now;
     };
     const onVisibility = () => {
-      if (document.hidden) {
+      if (bus.ui.micMuted) return;
+      if (hiddenPausesVoice()) {
         if (localRef.current === "on" && engineRef.current && !onceRef.current) {
           holdCtrlRef.current = false;
           setHolding(false);
@@ -10122,10 +10231,10 @@ function MicButton({
             if (hiddenFlushRef.current === p) hiddenFlushRef.current = null;
           });
         }
-      } else if (pausedForHiddenRef.current && localRef.current === "on") {
+      } else if (!document.hidden && pausedForHiddenRef.current && localRef.current === "on") {
         const waitFlush = hiddenFlushRef.current;
         const resumeMic = () => {
-          if (typeof document !== "undefined" && document.hidden || !pausedForHiddenRef.current || localRef.current !== "on") return;
+          if (document.hidden || !pausedForHiddenRef.current || localRef.current !== "on" || bus.ui.micMuted) return;
           pausedForHiddenRef.current = false;
           void engineRef.current?.start().catch(() => {
             void exitModeRef.current("manual");
@@ -10182,7 +10291,7 @@ function MicButton({
   }, [bus, holding]);
   const reading = local === "off" && bus.ui.playing;
   const showTurn = onceWaiting || bootNow().showStatusBar === false && bus.ui.state !== "speech" && (bus.ui.playing || bus.ui.turn === "agent-speaking");
-  const label = on && showTurn ? bus.ui.playing ? t("reading") : t("thinking") : reading ? t("stopReading") : on ? busy ? (
+  const label = on && bus.ui.micMuted ? t("micMuted") : on && showTurn ? bus.ui.playing ? t("reading") : t("thinking") : reading ? t("stopReading") : on ? busy ? (
     // UX：loading-model 是加载/下载模型而非识别——「识别中…」与状态不符。
     bus.ui.state === "loading-model" ? t("buttonLoading") : t("recognizing")
   ) : holdMode ? holding ? t("releaseToSend") : t("holdToTalk") : bus.ui.state === "wake" ? t("sayWake").replace("{wake}", bus.ui.wakeWord || t("wakeWord")) : (
@@ -10281,6 +10390,7 @@ function MicButton({
   const onPointerDown = (e) => {
     auxClickRef.current = auxClickPending(e.button, { mac: IS_MAC, ctrlKey: e.ctrlKey });
     if (!isPrimaryPress(e.button, { mac: IS_MAC, ctrlKey: e.ctrlKey })) return;
+    if (localRef.current === "on" && bus.ui.micMuted) return;
     lockSelection();
     holdPtrRef.current = { t: Date.now(), y: e.clientY, id: e.pointerId, button: e.button };
     e.currentTarget.setPointerCapture?.(e.pointerId);
@@ -10427,7 +10537,45 @@ function MicButton({
   const statusBarShown = bootNow().showStatusBar !== false;
   const micHint = bus.activeSessionId !== sessionId ? bus.ui.error ?? bus.ui.notice ?? "" : statusBarShown ? "" : bus.ui.error ?? (bus.ui.sseDown ? t("sseReconnect") : null) ?? bus.ui.notice ?? (bus.ui.idleWarn ? t("idleWarn30s") : null) ?? bus.ui.ttsNotice ?? "";
   const micHintInfo = !bus.ui.error && micHint !== "";
-  const visual = holding ? "holding" : bus.ui.playing ? "reading" : on && onceEnding ? "ending" : on && onceWaiting ? "waiting" : on ? holdMode ? "hold" : "on" : local === "pending" ? "pending" : "off";
+  const toggleInputMute = async () => {
+    const engine = engineRef.current;
+    if (!engine || localRef.current !== "on" || onceRef.current) return;
+    if (!bus.ui.micMuted) {
+      cancelAutoSend();
+      cancelPendingSubmit();
+      submitInFlightRef.current = false;
+      correctCycleRef.current++;
+      pausedForHiddenRef.current = false;
+      clearBreakTimer();
+      holdCtrlRef.current = false;
+      manualHoldRef.current = false;
+      toggleHoldRef.current = false;
+      setHolding(false);
+      isSpeechTrueCount = 0;
+      isSpeechFalseRun = 0;
+      bus.setUi({ micMuted: true, state: "idle", levels: [], partial: "", isSpeech: void 0 });
+      await engine.stop();
+      return;
+    }
+    if (micResumeRef.current === engine || hiddenPausesVoice()) return;
+    micResumeRef.current = engine;
+    try {
+      await engine.start();
+      if (engineRef.current !== engine || localRef.current !== "on") return;
+      if (hiddenPausesVoice()) {
+        await engine.stop();
+        return;
+      }
+      bus.setUi({ micMuted: false, error: null });
+      resetIdle();
+    } catch {
+      if (engineRef.current === engine) bus.setUi({ error: t("micUnavailable") });
+    } finally {
+      if (micResumeRef.current === engine) micResumeRef.current = null;
+    }
+  };
+  const inputVisual = bus.ui.micMuted ? "muted" : holdMode ? "hold" : "on";
+  const visual = holding ? "holding" : bus.ui.playing ? "reading" : on && onceEnding ? "ending" : on && onceWaiting ? "waiting" : on ? inputVisual : local === "pending" ? "pending" : "off";
   const eqKind = visual === "reading" ? "out" : visual === "on" || visual === "holding" ? "in" : null;
   (0, import_react3.useEffect)(() => {
     const el = btnRef.current;
@@ -10488,7 +10636,7 @@ function MicButton({
   const shortcutDisp = formatShortcutForDisplay(bootNow().shortcut, IS_MAC);
   const composerDisp = formatShortcutForDisplay(bootNow().composerShortcut, IS_MAC);
   const shortcutSuffix = shortcutDisp && composerDisp ? t("titleShortcutComposerSuffix", { keys: shortcutDisp, composerKeys: composerDisp }) : shortcutDisp ? t("titleShortcutSuffix", { keys: shortcutDisp }) : composerDisp ? t("titleShortcutSuffix", { keys: composerDisp }) : "";
-  const title = bus.ui.error ? String(bus.ui.error) : reading ? t("stopReading") : on ? `${holdMode ? IS_MAC ? t("titleHoldMac") : t("titleHold") : bootNow().mode === "once" ? t("titleOnce") : IS_MAC ? t("titleToggleMac") : t("titleToggle")}${shortcutDisp ? t("titleShortcutSuffix", { keys: shortcutDisp }) : ""}` : `${holdMode ? t("titleEnterHold") : t("titleEnter")}${shortcutSuffix}`;
+  const title = bus.ui.error ? String(bus.ui.error) : reading ? t("stopReading") : on && bus.ui.micMuted ? t("micMuted") : on ? `${holdMode ? IS_MAC ? t("titleHoldMac") : t("titleHold") : bootNow().mode === "once" ? t("titleOnce") : IS_MAC ? t("titleToggleMac") : t("titleToggle")}${shortcutDisp ? t("titleShortcutSuffix", { keys: shortcutDisp }) : ""}` : `${holdMode ? t("titleEnterHold") : t("titleEnter")}${shortcutSuffix}`;
   return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
     /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "dshvm-mic-group", "data-dshvm": "mic-group", children: [
       /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
@@ -10512,7 +10660,7 @@ function MicButton({
               void exitModeRef.current("manual");
               return;
             }
-            if (holdMode && !readingOutside()) {
+            if (holdMode && !readingOutside() && !bus.ui.micMuted) {
               if (e.detail !== 0) return;
             }
             toggle();
@@ -10561,6 +10709,19 @@ function MicButton({
               String(elapsed % 60).padStart(2, "0")
             ] })
           ]
+        }
+      ),
+      on && !onceWaiting && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+        "button",
+        {
+          type: "button",
+          className: "dshvm-mute",
+          "data-dshvm": "mic-mute",
+          "aria-label": t("muteMic"),
+          "aria-pressed": bus.ui.micMuted,
+          title: bus.ui.micMuted ? t("unmuteMic") : t("muteMic"),
+          onClick: () => void toggleInputMute(),
+          children: bus.ui.micMuted ? t("unmuteMic") : t("muteMic")
         }
       ),
       scope && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
@@ -10666,7 +10827,7 @@ function VoiceStatusBar({ bus, sessionId }) {
   const isActive = b.active === sessionId;
   if (!isActive || b.ui.boot?.showStatusBar === false) return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(import_jsx_runtime2.Fragment, {});
   const manualBargeIn = b.ui.boot?.bargeInMode === "manual" || b.ui.bargeInDetectFallback === true;
-  const stateText = b.ui.state === "loading-model" ? t("loadingModel") : b.ui.state === "transcribing" ? transcribingSec >= 2 ? t("recognizingSec").replace("{sec}", String(transcribingSec)) : t("recognizing") : b.ui.holding ? t("barHolding") : b.ui.state === "wake" ? t("sayWake").replace("{wake}", b.ui.wakeWord || t("wakeWord")) : b.ui.state === "speech" ? b.ui.mode === "hold" ? t("holdDots") : t("listening") : b.ui.playing ? manualBargeIn ? IS_MAC ? t("readingManualMac") : t("readingManual") : t("reading") : b.ui.turn === "agent-speaking" ? b.ui.ttsNotice || t("thinking") : b.ui.mode === "hold" ? IS_MAC ? t("barHoldMac") : t("barHold") : b.ui.mode === "once" ? t("barOnce") : t("barListening");
+  const stateText = b.ui.micMuted ? t("micMuted") : b.ui.state === "loading-model" ? t("loadingModel") : b.ui.state === "transcribing" ? transcribingSec >= 2 ? t("recognizingSec").replace("{sec}", String(transcribingSec)) : t("recognizing") : b.ui.holding ? t("barHolding") : b.ui.state === "wake" ? t("sayWake").replace("{wake}", b.ui.wakeWord || t("wakeWord")) : b.ui.state === "speech" ? b.ui.mode === "hold" ? t("holdDots") : t("listening") : b.ui.playing ? manualBargeIn ? IS_MAC ? t("readingManualMac") : t("readingManual") : t("reading") : b.ui.turn === "agent-speaking" ? b.ui.ttsNotice || t("thinking") : b.ui.mode === "hold" ? IS_MAC ? t("barHoldMac") : t("barHold") : b.ui.mode === "once" ? t("barOnce") : t("barListening");
   const bars = Array.from({ length: WAVE_BARS }, (_, i) => b.ui.levels[i] ?? 0);
   const botBars = Array.from({ length: WAVE_BARS }, (_, i) => b.ui.botLevels[i] ?? 0);
   const telParts = [];
@@ -10692,8 +10853,8 @@ function VoiceStatusBar({ bus, sessionId }) {
       `AEC delay=${Math.round(b.ui.echoDelayMs ?? 0)}ms floor=${el.floorRms.toFixed(4)} resid=${el.residualRms.toFixed(4)}`
     );
   }
-  const displayText = b.ui.error ? b.ui.error : b.ui.sseDown ? t("sseReconnect") : b.ui.state === "loading-model" || b.ui.model ? b.ui.model ? `${t("loadingModel")} ${b.ui.model.file} ${b.ui.model.percent}%` : stateText : b.ui.holding ? b.ui.partial || stateText : b.ui.notice ? b.ui.notice : b.ui.idleWarn ? t("idleWarn30s") : b.ui.playing || b.ui.turn === "agent-speaking" ? stateText : b.ui.state === "wake" && b.ui.partial ? `${stateText} \xB7 ${b.ui.partial}` : b.ui.partial ? b.ui.partial : b.ui.ttsNotice ? b.ui.ttsNotice : stateText;
-  const showAecBadge = b.ui.aecOff === true && b.ui.boot?.bargeInMode !== "manual";
+  const displayText = b.ui.error ? b.ui.error : b.ui.sseDown ? t("sseReconnect") : b.ui.micMuted ? stateText : b.ui.state === "loading-model" || b.ui.model ? b.ui.model ? `${t("loadingModel")} ${b.ui.model.file} ${b.ui.model.percent}%` : stateText : b.ui.holding ? b.ui.partial || stateText : b.ui.notice ? b.ui.notice : b.ui.idleWarn ? t("idleWarn30s") : b.ui.playing || b.ui.turn === "agent-speaking" ? stateText : b.ui.state === "wake" && b.ui.partial ? `${stateText} \xB7 ${b.ui.partial}` : b.ui.partial ? b.ui.partial : b.ui.ttsNotice ? b.ui.ttsNotice : stateText;
+  const showAecBadge = !b.ui.micMuted && b.ui.aecOff === true && b.ui.boot?.bargeInMode !== "manual";
   const hasBadges = b.ui.isSpeech === true || Boolean(b.ui.ttsNotice) || showAecBadge;
   return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
     "div",
@@ -10770,7 +10931,7 @@ function VoiceStatusBar({ bus, sessionId }) {
                 clip: "rect(0 0 0 0)",
                 whiteSpace: "nowrap"
               },
-              children: b.ui.error || (b.ui.sseDown ? t("sseReconnect") : "") || b.ui.notice || (b.ui.idleWarn ? t("idleWarn30s") : "") || (b.ui.state === "transcribing" ? t("recognizing") : stateText)
+              children: b.ui.error || (b.ui.sseDown ? t("sseReconnect") : "") || (b.ui.micMuted ? stateText : "") || b.ui.notice || (b.ui.idleWarn ? t("idleWarn30s") : "") || (b.ui.state === "transcribing" ? t("recognizing") : stateText)
             }
           ),
           /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
