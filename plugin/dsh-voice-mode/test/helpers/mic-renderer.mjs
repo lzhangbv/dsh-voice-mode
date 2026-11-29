@@ -24,6 +24,7 @@ export function micRenderer() {
     async mount(fn){renderFn=fn;await flush()},
     async render(){dirty=true;await flush()},
     button(){return buttons(tree).find(n=>n.props.onPointerDown)},
+    control(name){return buttons(tree).find(n=>n.props['data-dshvm']===name)},
     async advance(ms){const end=now+ms;await flush();for(;;){const due=[...timers].filter(([,t])=>t.at<=end).sort((a,b)=>a[1].at-b[1].at)[0];if(!due)break;const [n,t]=due;now=t.at;if(t.interval)t.at+=t.ms;else timers.delete(n);t.fn();await flush()}now=end;await flush()},
     close(){unmount();Object.assign(globalThis,{setTimeout:saved.setTimeout,clearTimeout:saved.clearTimeout,setInterval:saved.setInterval,clearInterval:saved.clearInterval});Date.now=saved.dateNow;delete globalThis.__micHooks},
   }
@@ -34,6 +35,7 @@ export const asrStub=`export function createAsrEngine(options) {
     async start(){this.active=true;this.starts++;this.state='listening'},async stop(){this.active=false;this.stops++;this.holding=false},
     beginHeld(){if(this.active)this.holding=true},endHeld(){this.holding=false},async discardSegment(){},forceSend(){},
     onTelemetry(){},onLevel(){},onError(){},onNotice(){},onState(fn){this.stateFn=fn},onPartial(fn){this.partialFn=fn},onSegment(fn){this.segmentFn=fn},
-    echoLevels(){return {floorRms:0,residualRms:0,peakRms:0}},
+    echoLevels(){return {floorRms:0,residualRms:0,peakRms:0}},aboveEchoFloor(){return true},
+    speakFrame(isSpeech){options.onIsSpeech(isSpeech)},
   };globalThis.__micEngine=e;return e
 }`

@@ -287,6 +287,7 @@ export async function listEdgeVoices(force = false): Promise<Array<{ ShortName: 
 interface QueuedSentence {
   text: string
   epoch: number
+  onAudio?: (sentenceId: number) => void
 }
 
 interface SessionQueue {
@@ -602,7 +603,7 @@ export class TtsQueue {
   private closed = false
 
   /** 为某会话入队一句；若泵空闲则启动。 */
-  enqueue(sessionId: string, text: string): void {
+  enqueue(sessionId: string, text: string, onAudio?: (sentenceId: number) => void): void {
     if (this.closed) return // I-1：关闭后不入队、不起泵（否则会以 closed 状态再调 synthesize）
     // R15：有文本到达 = 本轮仍在产出，旧的「回合已结束」标记作废。此后到 host 的
     // noteTurnEnd 之间，队列排空只是句间/轮次间的空档，不得据此判定朗读结束。
@@ -619,7 +620,7 @@ export class TtsQueue {
       console.warn('[dsh-voice-mode] TTS queue overflow, dropping oldest sentence')
       q.pending.shift()
     }
-    q.pending.push({ text, epoch: q.epoch })
+    q.pending.push({ text, epoch: q.epoch, onAudio })
     void this.pump(sessionId, q)
   }
 
@@ -627,7 +628,7 @@ export class TtsQueue {
    * 弃掉某会话的所有积压并作废正在合成的句子（打断）。之后入队的句子
    * 获得新 epoch 正常播放。同时立刻中止在途合成（本地引擎杀子进程释放 CPU）。
    */
-  cancel(sessionId: string): void {
+  cancel(sessionId: string): number {
     const q = this.queues.get(sessionId)
     const wasBusy = Boolean(q?.busy)
     if (q) {
@@ -643,6 +644,7 @@ export class TtsQueue {
     // - 本会话在途时必须立刻中止（否则满核合成饿死 ASR 解码，打断后定稿等待可达分钟级）。
     const othersBusy = [...this.queues].some(([sid, other]) => sid !== sessionId && other.busy)
     if (wasBusy && !othersBusy) this.engine.interrupt?.()
+    return this.seq - 1
   }
 
   /** 会话退出/被抢占时彻底清理其队列（防止 Map 长期累积）。 */
@@ -746,6 +748,7 @@ export class TtsQueue {
         // R15 T-3：发号器是全局的（会话维度不再持有 seq），故本会话的句号必然大于它
         // 历史上的任何一句——即使中间的队列对象已被回收，见 queues 声明处的 seq 单调不变式。
         const sentenceId = this.seq++
+        item.onAudio?.(sentenceId)
         const mime = frameMime ?? this.engine.mime
         // 单 chunk（整句音频）+ final 帧（字幕文本）：客户端按句拼帧后解码起播。
         const dataFrame: TtsChunkFrame = {

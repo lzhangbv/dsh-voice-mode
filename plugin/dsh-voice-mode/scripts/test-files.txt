@@ -62,6 +62,7 @@ test/focus-ownership.test.mjs
 test/focus-switch.test.mjs
 test/focus-playback.test.mjs
 test/once-interrupt.test.mjs
+test/speak-tool.test.mjs
 test/finalize-concurrency.test.mjs
 test/telemetry-final-ready.test.mjs
 test/hold-cancel-watermark.test.mjs

@@ -6,11 +6,14 @@
  * RunAsNode 子进程（ELECTRON_RUN_AS_NODE=1），`fork(process.execPath)` 出来的子进程仍是 Electron，Kokoro 必然失败
  * （2026-10-02 在 Electron 44.0.0 / Node 24.18.1 下实测复现）。vits 走 WASM、Edge 走纯 JS，不受影响。
  *
- * 做法：宿主是 Electron 时，为 Kokoro 子进程另找一个**真正的 Node.js ≥18**（env `DSHVM_NODE` 优先，其次 PATH 上的 `node`）
- * 作为 execPath；找不到则明确报错并提示切换引擎，而不是等到合成时才抛出费解的原生错误。
+ * 宿主是 Electron 时，Kokoro 子进程使用独立 Node.js ≥18。依次探测
+ * DSHVM_NODE、DeepSeek 用户目录中的独立运行时、PATH 上的 node。
  * 非 Electron 宿主（Web 端）行为不变（沿用 process.execPath）。
  */
 import { spawnSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 
 export interface NativeRuntime {
   /** 子进程可执行文件；undefined = 沿用 process.execPath。 */
@@ -70,7 +73,10 @@ export function resolveNativeRuntime(opts: {
     const childEnv: NodeJS.ProcessEnv = { ...env }
     delete childEnv.ELECTRON_RUN_AS_NODE
     const probe = opts.probe ?? probeNode
-    const candidates = [env.DSHVM_NODE, 'node'].filter((c): c is string => typeof c === 'string' && c.length > 0)
+    const dshHome = env.DSH_HOME || join(homedir(), '.dsh')
+    const localNode = join(dshHome, 'runtimes', 'node', 'bin', process.platform === 'win32' ? 'node.exe' : 'node')
+    const candidates = [env.DSHVM_NODE, existsSync(localNode) ? localNode : undefined, 'node']
+      .filter((c): c is string => typeof c === 'string' && c.length > 0)
     let execPath: string | null = null
     for (const c of candidates) {
       execPath = probe(c, childEnv)

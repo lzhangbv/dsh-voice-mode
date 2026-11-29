@@ -13,7 +13,7 @@ let n = 0
 const ok = (c, m) => (assert.ok(c, m), n++)
 
 ok(/const TOGGLE_TIMEOUT_MS = [678]000/.test(src), '超时常量应为 6–8s')
-const enterIdx = src.indexOf('async enter(sessionId)')
+const enterIdx = src.indexOf('async enter(sessionId,')
 const exitIdx = src.indexOf('async exit(sessionId')
 ok(src.slice(enterIdx, exitIdx).includes('AbortSignal.timeout(TOGGLE_TIMEOUT_MS)'), 'bus.enter 缺超时')
 const enterBody = src.slice(enterIdx, exitIdx)

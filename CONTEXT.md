@@ -59,14 +59,14 @@ DSH 语音双工插件：进入语音模式 → 流式识别入草稿 → 静音
 
 | 键 | 默认 | 语义 |
 |---|---|---|
-| ttsEngine | edge | 朗读引擎 edge / vits / kokoro / openai / mimo（即时；openai 为自建或托管 `POST /v1/audio/speech`；mimo 为小米 `POST /v1/chat/completions`，**独立 mimoTts.apiKey**；两者失败均自动回退本地） |
+| ttsEngine | vits | 朗读引擎 edge / vits / kokoro / openai / mimo（即时；openai 为自建或托管 `POST /v1/audio/speech`；mimo 为小米 `POST /v1/chat/completions`，**独立 mimoTts.apiKey**；两者失败均自动回退本地） |
 | kokoroModel | int8 | Kokoro 精度 int8（109MB，CPU）/ fp32（311MB，音质更好）；即时切换，两档共用 103 音色 |
 | voice | 按引擎 | VITS 说话人名 / Kokoro sid 或中文名 / Edge ShortName / OpenAI 兼容引擎自由文本（即时） |
 | bargeInMode | detect | detect：探测本机原生 AEC，生效则自动打断，未生效则切换为 manual；manual 长按打断；auto 强制自动打断 |
 | echoGateDb | 6 | 打断要求 peak 高于 floor 此 dB；打不断降 3-4、噪音误打断升 8-10 |
 | interruptLevel | 0 | 确认帧数 3/2/1，越低越稳越慢 |
 | mode / silenceMs / shortcut / autoResume | toggle/1500/Ctrl+Shift+V/false | 交互（toggle 持续聆听 / hold 按住说话 / **once 说完就关**，PR #16）/静音断句/快捷键/切回自动恢复 |
-| readAloud | voice | PR #16：朗读范围——voice 仅语音模式回复 / always 当前可见会话的所有回复（含打字）/ off 从不朗读 |
+| readAloud | tool | tool 由模型在语音会话中调用 speak / voice 自动朗读语音模式回复 / always 自动朗读当前可见会话的所有回复 / off 从不朗读 |
 | showStatusBar | true | PR #16：输入框上方语音状态条；关则状态只显于麦克风按钮（计时在按钮下方、提示在按钮旁） |
 | showCaptions | true | PR #16：朗读字幕浮层；关则不显示字幕 |
 | senseITN | true | 批 2 P0：SenseVoice 逆文本归一化（数字/日期规范化；默认开） |

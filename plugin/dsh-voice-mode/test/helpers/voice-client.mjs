@@ -4,15 +4,20 @@ import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-export async function voiceClient(stubs = {}) {
+export async function voiceClient(stubs = {}, ctx) {
   const tmp=mkdtempSync(join(tmpdir(),'voice-client-')), requests=[], audios=[], sources=[]
   globalThis.sessionStorage={getItem:()=> 'tab',setItem(){}}
   globalThis.localStorage={getItem:()=>null,setItem(){},removeItem(){}}
   globalThis.location={origin:'http://localhost'}
   const windowEvents=new Map()
+  const documentEvents=new Map()
   globalThis.window={addEventListener(k,fn){if(!windowEvents.has(k))windowEvents.set(k,new Set());windowEvents.get(k).add(fn)},removeEventListener(k,fn){windowEvents.get(k)?.delete(fn)},getSelection:()=>null}
-  globalThis.document={createElement:()=>({remove(){}}),head:{appendChild(){}},visibilityState:'visible',hidden:false,documentElement:{classList:{add(){},remove(){}}},addEventListener(){},removeEventListener(){}}
+  globalThis.document={createElement:()=>({remove(){}}),head:{appendChild(){}},visibilityState:'visible',hidden:false,documentElement:{classList:{add(){},remove(){}}},
+    addEventListener(k,fn){if(!documentEvents.has(k))documentEvents.set(k,new Set());documentEvents.get(k).add(fn)},
+    removeEventListener(k,fn){documentEvents.get(k)?.delete(fn)},
+  }
   globalThis.HTMLElement=class {}
+  globalThis.HTMLTextAreaElement=class extends HTMLElement {}
   globalThis.Audio=class {constructor(){this.paused=true;audios.push(this)} async play(){this.paused=false;this.onplaying?.()} pause(){this.paused=true} removeAttribute(){} load(){} }
   globalThis.EventSource=class {
     listeners=new Map();constructor(){sources.push(this)}
@@ -28,11 +33,16 @@ export async function voiceClient(stubs = {}) {
       b.onLoad({filter:/.*/,namespace:'stub'},a=>({contents:stubs[a.path],loader:'js'}))
       b.onLoad({filter:/\/client\.tsx$/},a=>({contents:readFileSync(a.path,'utf8')+'\nexport { createVoiceBus };',loader:'tsx'}))}}]})
   const {createVoiceBus,MicButton}=await import(pathToFileURL(outfile))
-  const bus=createVoiceBus()
+  const bus=createVoiceBus(undefined, ctx)
   // bus.enter 创建 SSE；focus-only 场景不需要激活语音会话，订阅会建立连接。
   bus.subscribe(()=>{})
   return {bus,MicButton,requests,audios,sources,
     key(type,e){for(const fn of windowEvents.get(type)??[])fn(e)},
+    visibility(hidden){
+      document.hidden=hidden
+      document.visibilityState=hidden?'hidden':'visible'
+      for(const fn of documentEvents.get('visibilitychange')??[])fn()
+    },
     emit(type,data){sources.at(-1).emit(type,data)},
     finishAudio(){const a=audios[0];a.paused=true;a.onended?.()},
     audio(sid,seq){this.emit('audio',{sessionId:sid,sentenceId:seq,chunkId:0,final:false,audio:'/w=='});this.emit('audio',{sessionId:sid,sentenceId:seq,chunkId:1,final:true,audio:'',text:sid})},

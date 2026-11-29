@@ -70,3 +70,82 @@ try {
   assert.equal(c.bus.activeSessionId,null,'正常回合仍保留 10 秒丢失 idle 兜底')
   console.log('  ✓ once 长按打断后保留语音模式并恢复收音；重复 idle/兜底不误退；下一回合多 step 自然收尾')
 } finally {r.close();c.close();await h.close();delete globalThis.__micEngine}
+
+for (const { mode, readAloud } of [
+  { mode: 'once', readAloud: 'tool' },
+  { mode: 'once', readAloud: 'off' },
+  { mode: 'hold', readAloud: 'tool' },
+]) {
+  const host = await voiceHost({ readAloud })
+  const renderer = micRenderer()
+  const client = await voiceClient({ react: reactStub, 'asr.ts': asrStub })
+  const boot = { ...config, mode, readAloud }
+  client.bus.setUi({ boot })
+  const fetch = globalThis.fetch
+  globalThis.fetch = (url, init) => String(url).endsWith('/config')
+    ? Promise.resolve({ ok: true, json: async () => boot }) : fetch(url, init)
+  let draft = '', running = false, submissions = 0
+  try {
+    await host.post('toggle', { sessionId: 'A', on: true, tabId: 'tab' })
+    await renderer.mount(() => client.MicButton({
+      bus: client.bus,
+      sessionId: 'A',
+      useSession: select => select({ running }),
+      useInput: select => select({ draft, phase: 'idle' }),
+      inputActions: { setDraft(value) { draft = value }, submit() { submissions++; draft = '' } },
+    }))
+    if (mode === 'hold') {
+      const pointer = { button: 0, ctrlKey: false, clientY: 0, pointerId: 1, currentTarget: { setPointerCapture() {} } }
+      renderer.button().props.onPointerDown(pointer)
+      await renderer.advance(300)
+      assert.equal(globalThis.__micEngine.holding, true)
+      renderer.button().props.onPointerUp(pointer)
+    } else {
+      renderer.button().props.onClick({ detail: 1 })
+      await renderer.flush()
+    }
+    const mic = globalThis.__micEngine
+    mic.segmentFn('只问这一句。', { force: true })
+    await renderer.flush()
+    assert.equal(submissions, 1)
+    assert.equal(mic.active, false)
+    running = true
+    await renderer.render()
+    host.pre('A', 1)
+    await host.speak('A', '这段正文只用于文字显示。')
+    assert.equal(host.jobs.length, 0)
+    const { tool, options } = host.tools.get('speak')
+    const agent = { id: 'A' }
+    assert.equal(options.when({ agent }), readAloud === 'tool')
+    client.emit('turn', { sessionId: 'A', state: 'agent-speaking', turn: 1 })
+    if (readAloud === 'tool') {
+      await tool.execute({ text: '口头回复。' }, { agent, signal: new AbortController().signal })
+      await tick()
+      host.jobs[0].resolve()
+      await tick()
+      for (const frame of host.events().filter(event => event.type === 'audio')) client.emit('audio', frame)
+      await renderer.flush()
+      assert.equal(client.bus.ui.playing, true)
+    }
+    assert.equal(host.events().some(event => event.type === 'tts-idle'), false)
+    host.hooks.get('agent/turn-stopping')({ agent })
+    const idle = host.events().find(event => event.type === 'tts-idle')
+    assert.ok(idle)
+    client.emit('tts-idle', idle)
+    running = false
+    await renderer.render()
+    if (readAloud === 'tool') {
+      await renderer.advance(1300)
+      assert.equal(client.bus.activeSessionId, 'A', 'once waits for the device to finish playing')
+      client.finishAudio()
+    }
+    await renderer.advance(1300)
+    assert.equal(client.bus.activeSessionId, null)
+    console.log(`  ✓ ${mode} exits after the turn and any playback in ${readAloud} mode`)
+  } finally {
+    renderer.close()
+    client.close()
+    await host.close()
+    delete globalThis.__micEngine
+  }
+}

@@ -717,11 +717,11 @@ t('C-12：/cancel 载荷带 reason（停止朗读 / 用户打断）', () => {
 })
 t('C-12 接线：两个 /cancel 调用点分别带 stop-reading 与 interrupt', () => {
   const stop = srcBetween('stopReading(untilNextRun = false) {', '\n    },\n  }')
-  assert.ok(/cancelPayload\(\{/.test(stop), '「停止朗读」的 /cancel 未走 cancelPayload')
-  assert.ok(/reason: 'stop-reading'/.test(stop), '「停止朗读」的 /cancel 未带 reason=stop-reading')
-  const hard = srcBetween('const cancelP = fetch(', '\n        })\n')
-  assert.ok(/cancelPayload\(\{/.test(hard), '打断的 /cancel 未走 cancelPayload')
-  assert.ok(/reason: 'interrupt'/.test(hard), '打断的 /cancel 未带 reason=interrupt')
+  assert.ok(stop.includes("cancelSpeech(sid, true, 'stop-reading')"))
+  const interrupt = srcBetween('interruptSpeech(sessionId, keepAsr) {', '\n    },')
+  assert.ok(interrupt.includes("cancelSpeech(sessionId, keepAsr, 'interrupt')"))
+  const cancel = srcBetween('const cancelSpeech = async', 'const stopUntilRun')
+  assert.ok(cancel.includes('cancelPayload({ sessionId, keepAsr, reason, requestId, playback })'))
 })
 
 // --------------------------------------------------------------------------

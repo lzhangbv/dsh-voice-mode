@@ -33,7 +33,7 @@ declare module '@deepseek-ai/cordis' {
     /** 回合在 error 处终止（abort 不派发）；payload.agent.id 即会话 id。 */
     'agent/error'(payload: { agent: { id: string } }): void
     /** 每个 step 开始前的水位（waterfall，必须透传 next）；turn 为该 step 所属回合号。 */
-    'agent/pre-step'(payload: { agent: { id: string }; turn: number; step: number }, next: () => Promise<unknown>): Promise<unknown>
+    'agent/pre-step'(payload: { agent: { id: string }; turn: number; step: number; messages?: readonly { source?: { kind?: string } }[] }, next: () => Promise<unknown>): Promise<unknown>
   }
 }
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -43,6 +43,7 @@ import { rm } from 'node:fs/promises'
 import { createAsrRuntime, handleAsrRequest } from './asr-host.ts'
 import { AsrReplacementSchema, createAsrReplacer, type AsrReplacement } from './asr-replacements.ts'
 import { SentenceSegmenter } from './segmenter.ts'
+import { describeInterruptedSpeech, readPlaybackPosition, type QueuedSpeech } from './speech-playback.ts'
 import { EdgeTtsEngine, TtsQueue, listEdgeVoices, type TtsEngine } from './tts-queue.ts'
 import { redactSecrets } from './redact.ts'
 import { createSherpaVitsEngine, createSherpaKokoroEngine, TTS_MODEL_REPO, kokoroModelDir, type KokoroModel } from './tts-local.ts'
@@ -57,7 +58,7 @@ import { engineRebuildReason } from './engine-rebuild.ts'
 import { applyClearSecrets, buildSettingsGetView, mergePresetApiKeys } from './settings-view.ts'
 import { asTtsEngineKind, isLocalEngine, TTS_ENGINE_KINDS, type TtsEngineKind } from './engine-kind.ts'
 import { MimoTtsEngine } from './tts-mimo.ts'
-import { normalizePromptLang, previewSample, spokenPrompt, type PromptLang } from './prompts.ts'
+import { endVoicePrompt, normalizePromptLang, previewSample, spokenPrompt, type PromptLang } from './prompts.ts'
 import { pickKnownKeys, readLegacyVoiceSettings, readOverrides, settingsFilePath, unknownKeys, writeOverrides } from './settings-store.ts'
 
 export const name = 'voice-mode'
@@ -75,6 +76,7 @@ type TurnState = 'idle' | 'listening' | 'finalizing' | 'agent-speaking'
 interface ReadMute {
   turn: number | null
   streams: number
+  resumeOnUser?: boolean
 }
 
 /**
@@ -92,6 +94,8 @@ interface TurnPos {
   turn: number
   step: number
 }
+
+const VOICE_INTERRUPTION_TIMEOUT_MS = 15_000
 
 /**
  * R15（Issue #15 Important-10）：回合号**始终**不可得时的兜底解除条件。
@@ -188,7 +192,7 @@ const VOICE_SPOKEN_SECTION_ORDER = 10300
  */
 type AgentCarriedContext = AssembleContext & { agent?: { id: string } }
 
-export const inject = ['webServer', 'settings', 'sessions']
+export const inject = ['webServer', 'settings', 'sessions', 'tools', 'systemPrompt']
 
 /**
  * 模型缓存目录平台默认值：Windows 用 LOCALAPPDATA，类 Unix 用 ~/.cache。
@@ -229,7 +233,7 @@ export interface VoiceSettingsValue {
   /** 交互模式：toggle 持续聆听+自动端点断句；hold 按住说话、松手发送；once 说完一段、回复读完后自动退出。 */
   mode: 'toggle' | 'hold' | 'once'
   /** 朗读回复：voice 仅语音模式（默认）；always 当前可见会话的每条回复（含打字发送）；off 从不朗读。 */
-  readAloud: 'voice' | 'always' | 'off'
+  readAloud: 'tool' | 'voice' | 'always' | 'off'
   /** 字幕浮层（朗读时右下角显示当前句；默认开）。 */
   showCaptions: boolean
   /** 输入框上方状态条（默认开；关 = 状态全部收进麦克风按钮）。 */
@@ -292,9 +296,9 @@ export interface VoiceSettingsValue {
 
 /** 平台常量默认（最底层；config base 与用户设置逐层覆盖）。 */
 const VOICE_SETTINGS_DEFAULTS: VoiceSettingsValue = {
-  ttsEngine: 'edge',
+  ttsEngine: 'vits',
   kokoroModel: 'int8',
-  voice: 'zh-CN-XiaoxiaoNeural',
+  voice: 'suyingxue',
   rate: 1.1,
   interruptLevel: 0,
   silenceMs: 1500,
@@ -303,7 +307,7 @@ const VOICE_SETTINGS_DEFAULTS: VoiceSettingsValue = {
   autoSend: true,
   autoResume: false,
   mode: 'toggle',
-  readAloud: 'voice',
+  readAloud: 'tool',
   showCaptions: true,
   showStatusBar: true,
   // 批 7O（ADR-0006）：bargeInMode 默认 'auto' → 'detect'（I10 豁免：ADR-0006 已 accepted 拍板，
@@ -425,7 +429,7 @@ export function createVoiceSettingsSchema(defs?: Partial<VoiceSettingsValue>): z
       .default(d.mode)
       .description(DESC.mode),
     readAloud: z
-      .union([z.const('voice'), z.const('always'), z.const('off')])
+      .union([z.const('tool'), z.const('voice'), z.const('always'), z.const('off')])
       .default(d.readAloud)
       .description(DESC.readAloud),
     showCaptions: z.boolean().default(d.showCaptions).description(DESC.showCaptions),
@@ -573,7 +577,7 @@ export interface Config {
   /** 交互模式：toggle 持续聆听+自动端点断句；hold 按住说话、松手发送；once 说完一段、回复读完后自动退出。 */
   mode: 'toggle' | 'hold' | 'once'
   /** 朗读回复：voice 仅语音模式（默认）；always 当前可见会话的每条回复（含打字发送）；off 从不朗读。 */
-  readAloud: 'voice' | 'always' | 'off'
+  readAloud: 'tool' | 'voice' | 'always' | 'off'
   /** 字幕浮层（朗读时右下角显示当前句；默认开）。 */
   showCaptions: boolean
   /** 输入框上方状态条（默认开；关 = 状态全部收进麦克风按钮）。 */
@@ -677,14 +681,14 @@ export const Config: z<Config> = z.object({
   enabled: z.boolean().default(true),
   cacheDir: z.string().default(defaultModelCacheDir()),
   modelHost: z.string().default('https://huggingface.co'),
-  ttsEngine: z.union(TTS_ENGINE_KINDS.map((k) => z.const(k)) as [z<TtsEngineKind>, ...Array<z<TtsEngineKind>>]).default('edge'),
+  ttsEngine: z.union(TTS_ENGINE_KINDS.map((k) => z.const(k)) as [z<TtsEngineKind>, ...Array<z<TtsEngineKind>>]).default(VOICE_SETTINGS_DEFAULTS.ttsEngine),
   openaiTts: OpenAiTtsConfig,
   mimoTts: MimoTtsConfig,
   kokoroModel: z.union([z.const('int8'), z.const('fp32')]).default('int8'),
   allowLan: z.boolean().default(false),
   asrReplacements: z.array(AsrReplacementSchema).default([]),
   allowCustomModelHost: z.boolean().default(false),
-  voice: z.string().default('zh-CN-XiaoxiaoNeural'),
+  voice: z.string().default(VOICE_SETTINGS_DEFAULTS.voice),
   // I3（Issue #15 审查 Important）：数值旋钮补 min/max，与 VoiceSettingsValue schema
   // （createVoiceSettingsSchema）逐字段一致。早年 Config 层是裸 z.number()——cordis.patch.yml
   // 手滑写 rate:5 会得到五倍速朗读、silenceMs:10 会把每句话按音节碎切，且没有任何一层会拦。
@@ -702,7 +706,7 @@ export const Config: z<Config> = z.object({
   autoSend: z.boolean().default(true),
   autoResume: z.boolean().default(false),
   mode: z.union([z.const('toggle'), z.const('hold'), z.const('once')]).default('toggle'),
-  readAloud: z.union([z.const('voice'), z.const('always'), z.const('off')]).default('voice'),
+  readAloud: z.union([z.const('tool'), z.const('voice'), z.const('always'), z.const('off')]).default(VOICE_SETTINGS_DEFAULTS.readAloud),
   showCaptions: z.boolean().default(true),
   showStatusBar: z.boolean().default(true),
   bargeInMode: z.union([z.const('auto'), z.const('manual'), z.const('detect')]).default('detect'),
@@ -732,11 +736,6 @@ export const Config: z<Config> = z.object({
  * 0.1.7+ 路径 B：从插件自身 Config 派生出运行时设置值。
  * Config 已与 VoiceSettingsValue 逐字段一一对应（含默认值），故此处直接平面拷贝。
  */
-/** 客户端即时生效的显示类设置（SSE 'display' 下行）。 */
-function displayOf(v: VoiceSettingsValue): Pick<VoiceSettingsValue, 'readAloud' | 'showCaptions' | 'showStatusBar'> {
-  return { readAloud: v.readAloud, showCaptions: v.showCaptions, showStatusBar: v.showStatusBar }
-}
-
 function voiceSettingsFromConfig(config: Config): VoiceSettingsValue {
   const {
     ttsEngine, kokoroModel, voice, rate, interruptLevel, silenceMs,
@@ -784,6 +783,7 @@ export function apply(ctx: Context, config: Config): void {
   let focusedTabId: string | null = null
   /** B2：owner tab 标识 + 存活探活（关 tab 后自动让出，防 activeVoiceSession 悬挂）。 */
   let activeTabId: string | null = null
+  let lastVoiceSessionEndedByTool: string | null = null
   /** 活跃语音会话的界面语言（决定口语化提示词版本；由客户端 /toggle 上报，缺省中文以兼容旧客户端）。 */
   let activeVoiceLang: PromptLang = 'zh'
   let ownerYieldTimer: ReturnType<typeof setTimeout> | null = null
@@ -813,6 +813,9 @@ export function apply(ctx: Context, config: Config): void {
    * 不会变成永久静音（见 MUTED_STREAMS_WITHOUT_TURN）。
    */
   const turnOfSession = new Map<string, TurnPos>()
+  const interruptedSpeech = new Map<string, { step?: TurnPos; waitForInputUntil: number }>()
+  const queuedSpeech = new Map<string, QueuedSpeech[]>()
+  const playbackContexts = new Map<string, string>()
   /**
    * R15（Issue #15 Important-4）：有 llm/stream tap 在途的会话（tap 创建即置位，
    * tap 的 finally——onTurn('listening') 的唯一调用点——清位）。回收表项前据此避让：
@@ -859,6 +862,8 @@ export function apply(ctx: Context, config: Config): void {
    * delete 会把那条锁顶成 2 处，把「共用删除点」的不变式悄悄稀释掉。
    */
   const dropTurnTables = (sessionId: string): void => {
+    interruptedSpeech.delete(sessionId)
+    queuedSpeech.delete(sessionId)
     turnStates.delete(sessionId)
     turnGen.delete(sessionId)
     readMuted.delete(sessionId) // R15：静音闸门随之回收（防集合随会话数增长）
@@ -1274,6 +1279,77 @@ export function apply(ctx: Context, config: Config): void {
   ctx.effect(() => unsubscribe)
   // 生命周期收尾：插件卸载/热重载时关闭 TTS WebSocket（否则连接悬挂泄漏）。
   ctx.effect(() => () => void queue.close())
+  const voiceIsActive = (sessionId: string): boolean => config.enabled && sessionId === activeVoiceSession
+  // Keep this boundary structural: this plugin type-checks against multiple DSH releases.
+  type SpeechAgentContext = { agent: { id: string } }
+  type SpeechToolDefinition = {
+    name: string
+    description: string
+    parameters: Record<string, { type: 'string'; required: true; description: string }>
+    output: {
+      schema: { type: 'string' }
+      render(args: unknown, value: unknown): { type: 'text'; text: string }[]
+    }
+    execute(args: unknown, exec: SpeechAgentContext & { signal: AbortSignal; callId?: string }): Promise<string>
+  }
+  const toolRuntime = (ctx as Context & {
+    tools?: {
+      resolve?: unknown
+      register(tool: SpeechToolDefinition, options: { when(context: SpeechAgentContext): boolean }): () => void
+    }
+  }).tools
+  // Older ToolRuntime.register(definition) treats every registration as global.
+  // Step-time resolve is the capability that makes register(..., { when }) safe.
+  const tools = typeof toolRuntime?.resolve === 'function' ? toolRuntime : undefined
+  const currentReadAloud = (): VoiceSettingsValue['readAloud'] =>
+    !tools && vset.readAloud === 'tool' ? 'voice' : vset.readAloud
+  const displaySettings = () => ({
+    readAloud: currentReadAloud(), showCaptions: vset.showCaptions, showStatusBar: vset.showStatusBar,
+  })
+  const speakIsActive = (sessionId: string): boolean => voiceIsActive(sessionId) && currentReadAloud() === 'tool'
+  const speakTool: SpeechToolDefinition = {
+    name: 'speak',
+    description: 'Queue a short spoken message for the user in the active voice conversation. Call only when you choose to say something aloud. Work can continue while the audio plays.',
+    parameters: { text: { type: 'string', required: true, description: 'The exact short, conversational text to speak.' } },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: String(value) }],
+    },
+    async execute(args, exec) {
+      exec.signal.throwIfAborted()
+      const sessionId = exec.agent?.id
+      if (!sessionId || !speakIsActive(sessionId)) return 'Voice playback is not active.'
+      const interruption = interruptedSpeech.get(sessionId)
+      if (interruption && (Date.now() < interruption.waitForInputUntil ||
+          (interruption.step !== undefined && interruption.step === turnOfSession.get(sessionId)))) {
+        return 'Speech was interrupted in this step. Continue with the user’s latest input before speaking again.'
+      }
+      const text = (args as { text?: unknown } | null)?.text
+      if (typeof text !== 'string' || !text.trim() || text.length > 1000) {
+        throw new Error('speak requires between 1 and 1000 characters of spoken text')
+      }
+      const segmenter = new SentenceSegmenter()
+      const sentences: QueuedSpeech['sentences'] = [...segmenter.feed(text.trim()), ...segmenter.flush()]
+        .map(text => ({ text }))
+      if (!sentences.length) throw new Error('speak requires text that can be read aloud')
+      const calls = queuedSpeech.get(sessionId) ?? []
+      calls.push({ callId: exec.callId, sentences })
+      if (calls.length > 24) calls.shift()
+      queuedSpeech.set(sessionId, calls)
+      for (const sentence of sentences) {
+        queue.enqueue(sessionId, sentence.text, (id) => { sentence.id = id })
+      }
+      return 'Speech queued for playback.'
+    },
+  }
+  tools?.register(speakTool, { when: ({ agent }) => speakIsActive(agent.id) })
+  // Harness refreshes this context at request admission, including when a
+  // background tool and the interruption finish during the same step.
+  ctx.get?.('systemPrompt')?.context?.({
+    name: 'voice-mode:playback-interruption',
+    order: 130,
+    text: ({ agent }: AgentCarriedContext) => agent ? playbackContexts.get(agent.id) ?? '' : '',
+  })
   // 设置变化即时生效（applies 'live'）：音色/语速直接热更换；引擎切换重建引擎并
   // 清空在途队列（fork 新增）；其余在下次进入生效。
   // 批 A：先取 prev 再赋值 vset（顺序敏感——next.xxx !== prev.xxx 同一引用比较恒 false
@@ -1318,7 +1394,7 @@ export function apply(ctx: Context, config: Config): void {
     }
     vset = next
     // 显示类设置即时同步到所有标签页（不论从哪个标签页/哪条设置路径改的）。
-    broadcast('display', displayOf(next))
+    broadcast('display', displaySettings())
     const reason = engineRebuildReason(prev, next, engineKind, activeKokoroModel)
     if (reason === 'engine-switch') {
       engineKind = next.ttsEngine as TtsEngineKind
@@ -1382,20 +1458,44 @@ export function apply(ctx: Context, config: Config): void {
   const currentEngine = (): TtsEngineKind => engineKind
   checkRemoteConfig(engineKind)
 
-  /** B2：host 侧让出活跃会话（等价 /toggle off 的清理）。owner tab 失联超时调用。 */
+  /** 释放活跃语音会话的收音和播报。 */
   const yieldActiveSession = (expectedSid?: string | null): void => {
-    ownerYieldTimer = null
     const sid = activeVoiceSession
     if (!sid) return
     // 8s 宽限内若新 owner 已接管（activeVoiceSession 已变更），不得误让出健康新 owner。
     if (expectedSid !== undefined && expectedSid !== sid) return
+    if (ownerYieldTimer) {
+      clearTimeout(ownerYieldTimer)
+      ownerYieldTimer = null
+    }
     activeVoiceSession = null
     activeTabId = null
+    // 保留递增的句子序号，客户端重进后仍能拒绝迟到的旧音频。
     queue.cancel(sid)
     asr.reset(sid)
     clearTurnState(sid)
-    broadcast('mode', { active: null, ownerTabId: activeTabId })
+    broadcast('mode', { active: null, ownerTabId: null })
   }
+
+  tools?.register({
+    name: 'end_voice_session',
+    description: 'End the active voice conversation when the user asks to hang up or stop voice mode. Stop microphone capture and playback. The chat and its running jobs remain available.',
+    parameters: {},
+    output: speakTool.output,
+    async execute(_args, exec) {
+      exec.signal.throwIfAborted()
+      const sessionId = exec.agent?.id
+      if (!sessionId || !voiceIsActive(sessionId)) return 'Voice mode is already inactive.'
+      if (enteringToggles.has(sessionId)) toggleGen++
+      lastVoiceSessionEndedByTool = sessionId
+      const turn = turnOfSession.get(sessionId)?.turn ?? null
+      yieldActiveSession(sessionId)
+      if (currentReadAloud() === 'always' && focusedSessionId === sessionId) {
+        readMuted.set(sessionId, { turn, streams: 0 })
+      }
+      return 'Voice mode ended. Microphone capture and speech playback have been closed for this voice session.'
+    },
+  }, { when: ({ agent }) => voiceIsActive(agent.id) })
 
   // --- 语音口语化提示词：仅活跃语音会话的 system prompt 注入（TTS 朗读听感）。 ---
   // 设置项 spokenFormat（默认开，实时生效）：开启后仅 activeVoiceSession 的请求被注入；
@@ -1406,14 +1506,21 @@ export function apply(ctx: Context, config: Config): void {
   // 用法）；按 agent.id 精确匹配活跃语音会话，其它会话、子代理、后台任务会话均不注入
   // （模式隔离，验收点 7 之外的第二道隔离）。
   ctx.on('system-prompt/assemble', (assembly: PromptAssembly, context: AgentCarriedContext, next) => {
-    if (!config.enabled || !vset.spokenFormat) return next()
     const agentId = context.agent?.id
-    if (agentId !== undefined && agentId === activeVoiceSession) {
+    if (agentId === undefined || !voiceIsActive(agentId)) return next()
+    const readAloud = currentReadAloud()
+    const useSpeechTool = readAloud === 'tool'
+    const sections: string[] = []
+    if (useSpeechTool || (readAloud !== 'off' && vset.spokenFormat)) {
+      sections.push(spokenPrompt(activeVoiceLang, useSpeechTool))
+    }
+    if (tools) sections.push(endVoicePrompt(activeVoiceLang))
+    if (sections.length > 0) {
       // 交叉类型同时满足两种类型面：0.2.3 必填 order，0.2.2 及更早无该字段也不会触发
       // excess property 检查（对象字面量赋给已声明 order 的交叉类型）；name/text 仍受校验。
       const spokenSection: AssembledSection & { order: number } = {
         name: VOICE_SPOKEN_SECTION,
-        text: spokenPrompt(activeVoiceLang),
+        text: sections.join('\n'),
         order: VOICE_SPOKEN_SECTION_ORDER,
       }
       assembly.sections.push(spokenSection)
@@ -1438,8 +1545,8 @@ export function apply(ctx: Context, config: Config): void {
     // SessionQueue（pump 按会话各自跑），即并发合成 + 同时广播 = 两个标签页叠播。
     // 故 alwaysRead 只在「当前没有语音模式会话」时生效：语音模式是显式用户动作（占用麦克风、
     // 带 barge-in 语义），优先级高于「当前可见」。
-    const alwaysRead =
-      vset.readAloud === 'always' && focusedSessionId === sessionId && activeVoiceSession === null
+    const readAloud = currentReadAloud()
+    const alwaysRead = readAloud === 'always' && focusedSessionId === sessionId && activeVoiceSession === null
     if (activeVoiceSession !== sessionId && !alwaysRead) return next()
     const gen = (turnGen.get(sessionId) ?? 0) + 1
     turnGen.set(sessionId, gen)
@@ -1494,8 +1601,9 @@ export function apply(ctx: Context, config: Config): void {
         if ((turnGen.get(sessionId) ?? 0) !== gen) return
         setTurn(sessionId, state, turn)
       },
-      vset.readAloud !== 'off',
-      () => readMuted.has(sessionId) || turnGen.get(sessionId) !== gen,
+      readAloud === 'voice' || readAloud === 'always',
+      () => currentReadAloud() === 'tool' || currentReadAloud() === 'off' ||
+        readMuted.has(sessionId) || turnGen.get(sessionId) !== gen,
     )
   })
 
@@ -1535,9 +1643,14 @@ export function apply(ctx: Context, config: Config): void {
   // （llm/stream 的 GenerateOptions 不带 turn/step）。
   // 只记我们关心的会话（语音模式 / 焦点），否则这张表会随宿主里全部 agent 增长；
   // 回收走 dropTurnTables。waterfall：必须透传 next()。
-  ctx.on('agent/pre-step', ({ agent, turn, step }, next) => {
+  ctx.on('agent/pre-step', ({ agent, turn, step, messages }, next) => {
     const sid = agent.id
     if (sid === activeVoiceSession || sid === focusedSessionId) turnOfSession.set(sid, { turn, step })
+    // Tool continuations can start while the user is still speaking. Only a
+    // claimed user prompt releases the speech hold early.
+    const hasUserInput = messages?.some(({ source }) => source?.kind === 'user')
+    if (hasUserInput || messages === undefined) interruptedSpeech.delete(sid)
+    if (hasUserInput && readMuted.get(sid)?.resumeOnUser) readMuted.delete(sid)
     return next()
   })
 
@@ -1595,7 +1708,7 @@ export function apply(ctx: Context, config: Config): void {
             autoSend: vset.autoSend,
             autoResume: vset.autoResume,
             mode: vset.mode,
-            readAloud: vset.readAloud,
+            readAloud: currentReadAloud(),
             // 2026-11-20 UX：进模式前即可判断「云朗读缺 Key」，客户端据此常驻提示。
             ttsNeedsKey: keyState.keyRequired,
             ttsKeyPresent: keyState.keyPresent,
@@ -1790,11 +1903,13 @@ export function apply(ctx: Context, config: Config): void {
           let on: boolean | undefined
           let tabId: string | undefined
           let langRaw: unknown
+          let recover = false
           try {
-            const parsed = JSON.parse(body || '{}') as { sessionId?: string; on?: boolean; tabId?: string; lang?: unknown }
+            const parsed = JSON.parse(body || '{}') as { sessionId?: string; on?: boolean; tabId?: string; lang?: unknown; recover?: unknown }
             langRaw = parsed.lang
             sessionId = parsed.sessionId
             on = parsed.on
+            recover = parsed.recover === true
             tabId = typeof parsed.tabId === 'string' && parsed.tabId.length <= 64 ? parsed.tabId : undefined
           } catch {
             // ignore malformed body
@@ -1814,6 +1929,11 @@ export function apply(ctx: Context, config: Config): void {
           // strict: on 非布尔显式 400，防误落退出分支
           if (typeof on !== 'boolean') {
             respondJson(res, 400, { code: 'bad_request', error: 'invalid on' })
+            return
+          }
+          if (on && recover && sessionId === lastVoiceSessionEndedByTool) {
+            // ASR can receive a 403 before the client receives the end-of-mode event.
+            respondJson(res, 200, { active: activeVoiceSession, stale: true })
             return
           }
           // fork 加固：切换限流（每会话 2 次/2 秒——允许「进+退」这类正常快速操作对；
@@ -1855,6 +1975,7 @@ export function apply(ctx: Context, config: Config): void {
             // 双重奏根治：进入即 cancel 本会话旧 TTS 回合（epoch++ 杀孤儿泵 + 清积压；
             // seq 保留递增 → client 拒绝线在重入/403 恢复后仍有效，旧帧 ≤ 线被拒）。
             queue.cancel(sessionId)
+            if (lastVoiceSessionEndedByTool === sessionId) lastVoiceSessionEndedByTool = null
             // 全局单活：新会话进入即覆盖让出旧会话（Q11 切换会话自动让出）。
             // 让出用 cancel 而非 prune：保留 seq 递增，避免让出会话重入后 seq 归零
             // 撞上 client 残留拒绝线导致新句全被拒（静音）。
@@ -1880,23 +2001,7 @@ export function apply(ctx: Context, config: Config): void {
             // 只有「真的会改变状态」的 off 才推进代际：同一会话的活跃/在途进入都可被取消；
             // 对无关会话的 no-op off 不得误杀别人的在途 enter。
             if (activeVoiceSession === sessionId || enteringToggles.has(sessionId)) toggleGen++
-            if (activeVoiceSession === sessionId) {
-              activeVoiceSession = null
-              activeTabId = null
-              if (ownerYieldTimer) {
-                clearTimeout(ownerYieldTimer)
-                ownerYieldTimer = null
-              }
-              // 双重奏根治：退出用 cancel（epoch++ 杀孤儿泵 + 清积压）而非 prune——
-              // queue 保留使重入后 seq 连续递增 > client 拒绝线；prune 让 seq 归零
-              // 会撞上残留拒绝线导致新句全被拒（静音）。
-              queue.cancel(sessionId)
-              // B1：退出即清 host ASR 段（释放 WASM stream，防残留文本/段泄漏）。
-              asr.reset(sessionId)
-              // Fix：清理回合状态，防 turnStates/turnGen Map 随会话数量无限增长（M15）。
-              clearTurnState(sessionId)
-              broadcast('mode', { active: null, ownerTabId: null })
-            }
+            yieldActiveSession(sessionId)
           }
           respondJson(res, 200, { active: activeVoiceSession })
         })
@@ -2201,6 +2306,8 @@ export function apply(ctx: Context, config: Config): void {
         collectBody(req, res, MAX_JSON_BODY, (body) => {
           let sessionId: string | undefined
           let keepAsr = false
+          let requestId: string | undefined
+          let playback: ReturnType<typeof readPlaybackPosition>
           // R15（Issue #15 Important-9）：区分「停止朗读」与「用户打断」。
           // cancel 是五个语义完全不同的出口的共同出口（/cancel 停止朗读 · 用户打断 · 进模式 ·
           // 退模式 · 会话让出），而对队列可见的输入**只有 sessionId 一个** —— 两者都可能发
@@ -2211,10 +2318,14 @@ export function apply(ctx: Context, config: Config): void {
           // ——保守方向：最多退 10s 兜底，绝不提前退出。
           let isInterrupt = false
           try {
-            const parsed = JSON.parse(body || '{}') as { sessionId?: string; keepAsr?: unknown; reason?: unknown }
+            const parsed = JSON.parse(body || '{}') as {
+              sessionId?: string; keepAsr?: unknown; reason?: unknown; requestId?: unknown; playback?: unknown
+            }
             sessionId = parsed.sessionId
             keepAsr = parsed.keepAsr === true
+            if (typeof parsed.requestId === 'string' && parsed.requestId.length <= 128) requestId = parsed.requestId
             isInterrupt = parsed.reason === 'interrupt' // 精确比较：不做子串/模糊匹配
+            playback = readPlaybackPosition(parsed.playback)
           } catch {
             // ignore malformed body
           }
@@ -2228,20 +2339,46 @@ export function apply(ctx: Context, config: Config): void {
             // 停 TTS（epoch++，积压与在途全弃）；hold 打断带 keepAsr=1 时保留在途
             // ASR 段（按住说的前半句已上行，松手定稿以同一 epoch 增量续传，
             // 若 reset 会把 host 流清空导致定稿缺前半句——对抗审查第三轮 Blocker）。
-            queue.cancel(sessionId)
+            const through = queue.cancel(sessionId)
             // R15（Issue #15 Important-9）：回合以 abort / blocked / 空首步收场时，宿主**不**派发
             // agent/turn-stopping（abort 走 catch 直接重抛、blocked 走 return false），openTurns
             // 残留 → 回合闸门永不闭合 → 即便此后读尽也补不出 tts-idle，mode:once 只能等
             // ONCE_STALL_MS=10s 静默兜底。abandonTurn 只清闸门、**不补发**（补不补由 host 的
             // 上下文决定），且与上面 queue.cancel 语义**正交**：前者不碰 pending/在途，后者不碰
             // openTurns —— 两者互不覆盖，无先后依赖，调换顺序结果相同。
-            if (isInterrupt) queue.abandonTurn(sessionId)
+            const readAloud = currentReadAloud()
+            if (isInterrupt && readAloud !== 'tool') queue.abandonTurn(sessionId)
             // R15（Issue #15 Important-2 + Important-6 校正）：epoch 只作废**已入队**的句子，
             // 打断后仍在跑的 llm/stream 会把余句继续送进来（新 epoch 不作废）。此处记下
             // 「本回合静音 + 当时的回合号」，余句一律不入队（不合成、不计费、不下发）；
             // 解禁只发生在回合边界（tap 入口比对回合号），回合内的下一个 step 不解禁。
-            readMuted.set(sessionId, { turn: turnOfSession.get(sessionId)?.turn ?? null, streams: 0 })
+            const step = turnOfSession.get(sessionId)
+            if (readAloud === 'tool') {
+              const calls = queuedSpeech.get(sessionId)
+              queuedSpeech.delete(sessionId)
+              if (calls && playback && sessionId === activeVoiceSession && activeTabId &&
+                  requestId?.startsWith(`${activeTabId}:`)) {
+                const report = describeInterruptedSpeech(calls, playback)
+                if (report) {
+                  playbackContexts.delete(sessionId)
+                  playbackContexts.set(sessionId, report)
+                  if (playbackContexts.size > 16) {
+                    const oldest = playbackContexts.keys().next()
+                    if (!oldest.done) playbackContexts.delete(oldest.value)
+                  }
+                }
+              }
+              interruptedSpeech.set(sessionId, {
+                step,
+                waitForInputUntil: isInterrupt ? Date.now() + VOICE_INTERRUPTION_TIMEOUT_MS : 0,
+              })
+            } else {
+              readMuted.set(sessionId, { turn: step?.turn ?? null, streams: 0, resumeOnUser: isInterrupt })
+            }
             if (!keepAsr && sessionId === activeVoiceSession) asr.reset(sessionId)
+            if (requestId !== undefined) broadcast('audio-cutoff', { sessionId, requestId, through })
+            respondJson(res, 200, { ok: true, through })
+            return
           }
           respondJson(res, 200, { ok: true })
         })
@@ -2520,7 +2657,7 @@ export function apply(ctx: Context, config: Config): void {
         // 上线即告知当前模式归属（纠正多标签页/多会话漂移）。
         send('mode', { active: activeVoiceSession, ownerTabId: activeTabId })
         send('focus', { sessionId: focusedSessionId, tabId: focusedTabId })
-        send('display', displayOf(vset))
+        send('display', displaySettings())
         heartbeat = setInterval(() => {
           try {
             res.write(': hb\n')

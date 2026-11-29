@@ -2,6 +2,8 @@
  *  麦克风手势判定 / 竖条绘制 / 右键菜单方向键 / SSE 'replaced' 处理 /
  *  焦点归属（实例级所有权）/ 设置 scope 失效桥。 */
 
+import type { PlaybackPosition } from './speech-playback.ts'
+
 /** 快捷键是否与编辑操作撞车（全选/复制/粘贴/剪切/撤销/重做，含 Shift 变体如「粘贴纯文本」）：
  *  撞车的组合在输入框里不劫持，交给浏览器；其余组合在输入框里也能切换语音。 */
 export function isEditingShortcut(
@@ -237,8 +239,12 @@ export function cancelPayload(o: {
   sessionId: string
   keepAsr: boolean
   reason: 'stop-reading' | 'interrupt'
+  requestId?: string
+  playback?: PlaybackPosition
 }): string {
-  return JSON.stringify({ sessionId: o.sessionId, keepAsr: o.keepAsr, reason: o.reason })
+  return JSON.stringify({
+    sessionId: o.sessionId, keepAsr: o.keepAsr, reason: o.reason, requestId: o.requestId, playback: o.playback,
+  })
 }
 
 /* ---------------------------------------------------------------------------

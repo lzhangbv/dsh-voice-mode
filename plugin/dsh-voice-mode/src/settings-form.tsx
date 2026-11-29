@@ -2938,8 +2938,9 @@ export function VoiceSettingsCard({
                   <SegGroup
                     score={scope}
                     field="readAloud"
-                    value={value.readAloud ?? 'voice'}
+                    value={value.readAloud ?? 'tool'}
                     options={[
+                      { v: 'tool', label: tr('readAloudTool') },
                       { v: 'voice', label: tr('readAloudVoice') },
                       { v: 'always', label: tr('readAloudAlways') },
                       { v: 'off', label: tr('readAloudOff') },

@@ -241,8 +241,8 @@ t('client.tsx：idleBusyNow 接到真实活动源（播放 / 回合 / running / 
   )
   assertLine(
     busyWin,
-    /^hidden:\s*document\.hidden,?$/,
-    'idleBusyNow 未接 document.hidden——隐藏口径失效',
+    /^hidden:\s*hiddenPausesVoice\(\),?$/,
+    'idleBusyNow 必须区分后台持续聆听与隐藏时暂停收音',
   )
 })
 

@@ -178,7 +178,7 @@ t('键盘按住 Control 说话：220ms 快速响应、按它键立即丢弃、ho
   has(client, '}, 220)', 'client hold Control timer')
   has(client, 'if (holdCtrlRef.current) {\n          holdCtrlRef.current = false\n          setHolding(false)\n          engineRef.current?.endHeld(true)', 'client otherKeyDuringCtrl discard')
   has(client, 'bus.setUi({ holding })', 'client sync holding to status bar')
-  has(client, "const showAecBadge = b.ui.aecOff === true && b.ui.boot?.bargeInMode !== 'manual'", 'VoiceStatusBar manual barge-in suppresses contradictory aecOff badge')
+  has(client, "const showAecBadge = !b.ui.micMuted && b.ui.aecOff === true && b.ui.boot?.bargeInMode !== 'manual'", 'VoiceStatusBar suppresses aecOff while muted or using manual barge-in')
   has(form, 'formatShortcutForDisplay(draft, true)', 'ShortcutField Mac keycap preview')
 })
 

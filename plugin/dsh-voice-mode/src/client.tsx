@@ -46,6 +46,7 @@ import {
 import { isCloudEngine, type TtsEngineKind } from './engine-kind.ts'
 import { resolvePresetVoice } from './voice-resolution.ts'
 import { setRuntimeBoot } from './runtime-boot.ts'
+import { MAX_PLAYBACK_SENTENCES, type PlaybackPosition } from './speech-playback.ts'
 import { activeLocale, bindLocale, t, useLang, type TKey } from './i18n.ts'
 
 /**
@@ -120,6 +121,7 @@ export const inject = ['slots', 'sessions']
 
 interface VoiceUiState {
   state: AsrState
+  micMuted: boolean
   partial: string
   /** 麦克风端电平（采集侧 RMS，按 100ms 周期推）。 */
   levels: number[]
@@ -309,7 +311,7 @@ interface VoiceBus {
   ui: VoiceUiState
   subscribe(fn: (b: { active: string | null; ui: VoiceUiState }) => void): () => void
   setUi(patch: Partial<VoiceUiState>): void
-  enter(sessionId: string): Promise<{ ok: boolean; error?: string; preempted?: boolean }>
+  enter(sessionId: string, recover?: boolean): Promise<{ ok: boolean; error?: string; preempted?: boolean }>
   isPreemptedByOther?(sessionId: string): boolean
   /** 退出语音模式。keepAudio=true（打字退出，I2）时不停播——AI 朗读继续，
    *  只停 ASR/让出 host（用户只是想打字，没让 AI 闭嘴）。 */
@@ -333,8 +335,7 @@ interface VoiceBus {
   echoDelayMs(): number
   /** P3-3：恢复 TTS 增益（无爆音斜坡；hardBreak 打断后调用，确保音量不残留压低态）。 */
   unduckAudio(): void
-  /** 取消当前回合（keepInbox 保新消息，Q2 打断第二层）。 */
-  cancelTurn(sessionId: string): void
+  interruptSpeech(sessionId: string, keepAsr: boolean): Promise<void>
   /** Issue #15 批 2：运行中 steer 直提交（SessionFace.prompt 一等 API）。
    *  true=已直达（调用方清草稿+跳过 submit 防双发）；false=回退队列路径。 */
   steerSubmit(sessionId: string, text: string): Promise<boolean>
@@ -415,7 +416,7 @@ interface MenuScope {
 /** 即时生效的显示类设置（朗读范围/字幕浮层/状态条）：不走「下次进入生效」的 fetchConfig 快照。 */
 function displaySettings(c: Partial<VoiceBootConfig>): Pick<VoiceBootConfig, 'readAloud' | 'showCaptions' | 'showStatusBar'> {
   return {
-    readAloud: c.readAloud === 'always' || c.readAloud === 'off' ? c.readAloud : 'voice',
+    readAloud: c.readAloud ?? 'tool',
     showCaptions: c.showCaptions !== false,
     showStatusBar: c.showStatusBar !== false,
   }
@@ -479,6 +480,13 @@ function parseShortcut(s: string): { ctrl: boolean; shift: boolean; alt: boolean
   if (!mods.ctrl && !mods.shift && !mods.alt && !mods.meta) return null
   return { ...mods, key }
 }
+
+const speechModeLabels = {
+  tool: 'readAloudTool',
+  voice: 'readAloudVoice',
+  always: 'readAloudAlways',
+  off: 'readAloudOff',
+} as const
 
 /** 自动恢复引导只在每个浏览器提示一次（localStorage 记忆）。 */
 const AUTO_RESUME_HINT_KEY = 'dshvm-autoresume-hint-seen'
@@ -688,6 +696,7 @@ function createAudioEngine(
 ): {
   push(frame: PlayFrame): void
   skip(): void
+  playbackPosition(sessionId: string): PlaybackPosition
   /** 手势栈内预热 AudioContext（Safari 非手势栈新建会 suspended 静默）。 */
   warm(): void
   /** P3-3：恢复 TTS 增益（≥30ms 斜坡，无爆音；打断后调用）。 */
@@ -723,9 +732,40 @@ function createAudioEngine(
   let nextEndAt = 0
   /** 当前已 start 的源（skip 时全部 stop）。 */
   const activeSrcs = new Set<AudioBufferSourceNode>()
+  const scheduledAudio = new Map<number, { sessionId: string; start: number; end: number }>()
+  const completedAudio = new Map<number, string>()
+  let fallbackFrame: PlayFrame | null = null
   let decoding = false
   /** 字幕队列：随真实起播推进（多句连播时字幕不能领先音频一整句）。 */
   const captionQueue: string[] = []
+
+  const noteCompleted = (seq: number, sessionId: string): void => {
+    completedAudio.set(seq, sessionId)
+    if (completedAudio.size > MAX_PLAYBACK_SENTENCES) {
+      const oldest = completedAudio.keys().next()
+      if (!oldest.done) completedAudio.delete(oldest.value)
+    }
+  }
+
+  // The render callback may fire before the output device has finished a
+  // sentence. Capture progress against the output clock.
+  const acknowledgeOutput = (): number => {
+    if (!ctx) return 0
+    let time = ctx.currentTime - (ctx.outputLatency ?? 0) - (ctx.baseLatency ?? 0)
+    try {
+      const output = ctx.getOutputTimestamp?.()
+      if (output?.performanceTime && typeof output.contextTime === 'number') time = output.contextTime
+    } catch {
+      // A missing device clock must not prevent the player from stopping.
+    }
+    for (const [seq, { sessionId, end }] of scheduledAudio) {
+      if (end <= time) {
+        noteCompleted(seq, sessionId)
+        scheduledAudio.delete(seq)
+      }
+    }
+    return time
+  }
 
   const warm = (): void => {
     if (ctx) {
@@ -764,6 +804,7 @@ function createAudioEngine(
       return
     }
     fallbackBusy = true
+    fallbackFrame = frame
     const myGen = ++fallbackGen
     revokeFallbackUrl()
     // B7：沿用宿主校验通过的 audio/* MIME（WAV / MP3 / Ogg / FLAC / AAC），未知回退 audio/mpeg。
@@ -779,6 +820,7 @@ function createAudioEngine(
       if (myGen !== fallbackGen) return
       revokeFallbackUrl()
       fallbackBusy = false
+      fallbackFrame = null
       if (!fallback && ctx) {
         if (pending.length > 0) drainPending()
         else {
@@ -787,7 +829,11 @@ function createAudioEngine(
         }
       } else playFallback()
     }
-    fallbackAudio.onended = next
+    fallbackAudio.onended = () => {
+      if (myGen !== fallbackGen) return
+      noteCompleted(frame.seq, frame.sessionId)
+      next()
+    }
     fallbackAudio.onerror = next
     fallbackAudio.onplaying = () => {
       try {
@@ -853,6 +899,8 @@ function createAudioEngine(
           }
           src.start(at)
           nextEndAt = at + buf.duration
+          acknowledgeOutput()
+          scheduledAudio.set(frame.seq, { sessionId: frame.sessionId, start: at, end: nextEndAt })
           // P3-2：把播放 PCM（decodeAudioData 输出的 buffer 采样率）+ 调度墙钟
           // 回传给回声参考池（采集侧经 windowAt 对齐取参考，前导 ECHO_DELAY_MS）。
           try {
@@ -880,6 +928,8 @@ function createAudioEngine(
         }
       } catch {
         // 解码失败：先摘除 onended 再停掉 Web Audio 在途源（防迟到 onended 误清 UI/captionQueue），整段降级（保句序）。
+        acknowledgeOutput()
+        scheduledAudio.clear()
         for (const src of activeSrcs) {
           src.onended = null
           try {
@@ -916,10 +966,25 @@ function createAudioEngine(
       pending.push(frame)
       drainPending()
     },
+    playbackPosition(sessionId) {
+      const time = acknowledgeOutput()
+      const playing = [...scheduledAudio].find(([, entry]) =>
+        entry.sessionId === sessionId && entry.start < time && time < entry.end,
+      )
+      const partial = playing?.[0] ?? (
+        fallbackFrame?.sessionId === sessionId && !fallbackAudio.paused && fallbackAudio.currentTime > 0
+          ? fallbackFrame.seq : undefined
+      )
+      const completed = [...completedAudio].filter(([, sid]) => sid === sessionId).map(([seq]) => seq)
+      return { completed, partial }
+    },
     skip() {
+      acknowledgeOutput()
+      scheduledAudio.clear()
       pending.length = 0
       fallbackGen++
       fallbackBusy = false
+      fallbackFrame = null
       revokeFallbackUrl()
       nextEndAt = 0 // P1-2/I1：打断后清调度基准，下句从 now 起播（防空窗）
       fallbackAudio.onended = null
@@ -1020,7 +1085,7 @@ function createVoiceBus(basePath: string = BASE_PATH, ctx?: any): VoiceBus {
     autoSend: true,
     autoResume: false,
     mode: 'toggle',
-    readAloud: 'voice',
+    readAloud: 'tool',
     showCaptions: true,
     showStatusBar: true,
     // 批 7O（ADR-0006）：默认 detect（与 src/index.ts VOICE_SETTINGS_DEFAULTS 对齐）。
@@ -1056,6 +1121,7 @@ function createVoiceBus(basePath: string = BASE_PATH, ctx?: any): VoiceBus {
   }
   const ui: VoiceUiState = {
     state: 'idle',
+    micMuted: false,
     partial: '',
     levels: [],
     botLevels: [],
@@ -1451,6 +1517,14 @@ function createVoiceBus(basePath: string = BASE_PATH, ctx?: any): VoiceBus {
         // ignore malformed frame
       }
     })
+    source.addEventListener('audio-cutoff', (e: MessageEvent<string>) => {
+      try {
+        const { sessionId, requestId, through } = JSON.parse(e.data)
+        acceptAudioCutoff(sessionId, requestId, through)
+      } catch {
+        // Ignore malformed events.
+      }
+    })
     // P2-4：host 回合状态下行（思考中/朗读中展示）。
     source.addEventListener('turn', (e: MessageEvent<string>) => {
       try {
@@ -1655,6 +1729,38 @@ function createVoiceBus(basePath: string = BASE_PATH, ctx?: any): VoiceBus {
   // doSkipAudio（skip/打断/退出）设；enter 既不清也不设（重入后新句 seq > 线，
   // 旧帧 ≤ 线仍被拒，见 enter 内注释）。
   const rejectSeqUpTo = new Map<string, number>()
+  const pendingAudioCutoffs = new Map<string, string>()
+  let nextCutoffRequest = 0
+  const acceptAudioCutoff = (sessionId: string, requestId: string, through?: number): void => {
+    if (pendingAudioCutoffs.get(sessionId) !== requestId) return
+    if (typeof through === 'number' && Number.isSafeInteger(through)) {
+      rejectSeqUpTo.set(sessionId, Math.max(rejectSeqUpTo.get(sessionId) ?? -1, through))
+    }
+    pendingAudioCutoffs.delete(sessionId)
+  }
+  const cancelSpeech = async (sessionId: string, keepAsr: boolean, reason: 'stop-reading' | 'interrupt'): Promise<void> => {
+    const requestId = `${TAB_ID}:${++nextCutoffRequest}`
+    const playback = (ui.boot.readAloud ?? 'tool') === 'tool' && sessionId === activeSessionId
+      ? engine.playbackPosition(sessionId) : undefined
+    pendingAudioCutoffs.set(sessionId, requestId)
+    doSkipAudio(sessionId)
+    try {
+      const response = await fetch(`${location.origin}${basePath}/cancel`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: cancelPayload({ sessionId, keepAsr, reason, requestId, playback }),
+        signal: AbortSignal.timeout(3000),
+      })
+      if (response.ok) {
+        const { through } = (await response.json()) as { through?: number }
+        acceptAudioCutoff(sessionId, requestId, through)
+      }
+    } catch {
+      // Playback already stopped locally; the host may be disconnected.
+    } finally {
+      acceptAudioCutoff(sessionId, requestId)
+    }
+  }
   /** 「停止朗读」要等到下一次回合开始才解除的会话（见 stopReading）。 */
   const stopUntilRun = new Set<string>()
   /** 已收到工具调用、回合内还会再开一步的会话（'tool' 广播置位，下一个
@@ -1670,11 +1776,12 @@ function createVoiceBus(basePath: string = BASE_PATH, ctx?: any): VoiceBus {
   /** 本句已收到的 chunk 数（final 时与帧头校验：SSE 断线丢帧则丢弃坏句）。 */
   let curChunkCount = 0
   audioListeners.add((frame) => {
+    if (pendingAudioCutoffs.has(frame.sessionId)) return
     if (frame.sessionId === activeSessionId && ui.ttsDrained) {
       ui.ttsDrained = false
       notify()
     }
-    const readAloud = ui.boot.readAloud ?? 'voice'
+    const readAloud = ui.boot.readAloud ?? 'tool'
     if (readAloud === 'off') return
     const alwaysHere =
       readAloud === 'always' &&
@@ -1856,13 +1963,13 @@ function createVoiceBus(basePath: string = BASE_PATH, ctx?: any): VoiceBus {
       if (voiceOwnerTab !== null && voiceOwnerTab !== TAB_ID) return true
       return false
     },
-    async enter(sessionId) {
+    async enter(sessionId, recover) {
       engine.resetFallback() // I-4
       try {
         const res = await fetch(`${location.origin}${basePath}/toggle`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ sessionId, on: true, tabId: TAB_ID, lang: activeLocale() }),
+          body: JSON.stringify({ sessionId, on: true, tabId: TAB_ID, lang: activeLocale(), recover }),
           signal: AbortSignal.timeout(TOGGLE_TIMEOUT_MS), // I-7：宿主无响应不再让按钮永久 pending
         })
         const out = (await res.json()) as { active?: string | null; stale?: boolean; error?: string; code?: string }
@@ -1960,17 +2067,11 @@ function createVoiceBus(basePath: string = BASE_PATH, ctx?: any): VoiceBus {
     unduckAudio() {
       engine.unduck()
     },
-    cancelTurn(sessionId) {
-      try {
-        // 打断第二层：取消当前回合（官方 session.cancel 无参；Host 保留队列中的新消息）。
-        ctx?.sessions?.binding?.(sessionId)?.session.cancel?.()
-      } catch {
-        // cancel 失败不抛到录音循环
-      }
+    interruptSpeech(sessionId, keepAsr) {
+      return cancelSpeech(sessionId, keepAsr, 'interrupt')
     },
     steerSubmit(sessionId, text) {
-      // Issue #15 批 2：运行中 steer 直提交。与 cancelTurn 同源访问
-      // ctx.sessions.binding(sessionId).session；prompt(content,'steer') 直达，
+      // 运行中通过 ctx.sessions.binding(sessionId).session 直投 steer。
       // 失败/老宿主由 trySteerSubmit 吞掉返回 false → 调用方回退队列路径。
       try {
         const session = ctx?.sessions?.binding?.(sessionId)?.session as SteerSession | undefined
@@ -2014,19 +2115,16 @@ function createVoiceBus(basePath: string = BASE_PATH, ctx?: any): VoiceBus {
     },
     stopReading(untilNextRun = false) {
       const sid = activeSessionId ?? focusedSessionId
-      doSkipAudio(sid)
-      if (!sid) return
-      rejectSeqUpTo.set(sid, STOP_READING_LINE)
-      if (untilNextRun) stopUntilRun.add(sid)
-      else stopUntilRun.delete(sid)
-      void fetch(`${location.origin}${basePath}/cancel`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        // reason=stop-reading：host 据此**不**动回合闸门（否则「停止朗读」后的排空分支
-        // 会补发 tts-idle → mode:once 提前退出，R15 Important-1 回归）。
-        body: cancelPayload({ sessionId: sid, keepAsr: true, reason: 'stop-reading' }),
-        signal: AbortSignal.timeout(3000),
-      }).catch(() => {})
+      if (!sid) {
+        doSkipAudio()
+        return
+      }
+      if (ui.boot.readAloud !== 'tool') {
+        rejectSeqUpTo.set(sid, STOP_READING_LINE)
+        if (untilNextRun) stopUntilRun.add(sid)
+        else stopUntilRun.delete(sid)
+      }
+      void cancelSpeech(sid, true, 'stop-reading')
     },
     dispose() {
       if (noticeTimer) {
@@ -2073,7 +2171,7 @@ interface VoiceBootConfig {
   /** once = 说完一段、回复读完后自动退出。 */
   mode: 'toggle' | 'hold' | 'once'
   /** 朗读回复：voice 仅语音模式 / always 当前可见会话的每条回复 / off 从不。 */
-  readAloud: 'voice' | 'always' | 'off'
+  readAloud: 'tool' | 'voice' | 'always' | 'off'
   /** 字幕浮层开关（默认开）。 */
   showCaptions: boolean
   /** 输入框上方状态条开关（默认开）。 */
@@ -2175,6 +2273,7 @@ html.dshvm-holding, html.dshvm-holding * {
 .dshvm-mic svg { display: block; }
 .dshvm-mic[data-state="pending"] { --c: var(--dsw-alias-state-business-primary, #58a6ff); }
 .dshvm-mic[data-state="on"] { --c: var(--dsw-alias-state-success-primary, #2ea043); }
+.dshvm-mic[data-state="muted"] { --c: var(--dsw-alias-label-tertiary, #8b949e); }
 .dshvm-mic[data-state="hold"] { --c: var(--dsw-alias-state-business-primary, #58a6ff); }
 .dshvm-mic[data-state="holding"] { --c: var(--dsw-alias-state-error-primary, #f85149); }
 .dshvm-mic[data-state="reading"] { --c: var(--dsw-alias-state-business-primary, #58a6ff); }
@@ -2194,6 +2293,17 @@ html.dshvm-holding, html.dshvm-holding * {
   background: var(--dsw-specific-input-major, transparent); font-size: 9.5px; line-height: 12px; color: var(--dsw-alias-label-tertiary, #8b949e);
   font-variant-numeric: tabular-nums; white-space: nowrap; pointer-events: none; }
 .dshvm-mic-group { display: inline-flex; align-items: center; gap: 2px; position: relative; flex: none; }
+.dshvm-mute {
+  flex: none; min-height: 30px; padding: 0 7px; border: 0; border-radius: 7px;
+  background: transparent; color: var(--dsw-alias-label-secondary, #8b949e); cursor: pointer;
+  font: inherit; font-size: 12px; white-space: nowrap;
+}
+.dshvm-mute:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(139,148,158,.14)); }
+.dshvm-mute:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary, #58a6ff); }
+.dshvm-mute[aria-pressed="true"] {
+  color: var(--dsw-alias-state-error-primary, #cf222e);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
 .dshvm-mic-more {
   display: none; width: 26px; height: 34px; padding: 0; border: none; border-radius: 999px;
   background: transparent; color: var(--dsw-alias-label-tertiary, #8b949e); cursor: pointer;
@@ -2360,7 +2470,7 @@ function MicMenu({
     })
   }
   const mode = v.mode === 'hold' || v.mode === 'once' ? v.mode : 'toggle'
-  const read = v.readAloud === 'always' || v.readAloud === 'off' ? v.readAloud : 'voice'
+  const read = v.readAloud ?? 'tool'
   return (
     <div ref={menuRef} className="dshvm-menu" role="menu" aria-label={t('stateVoiceMode')} style={pos}>
       <div role="group" aria-labelledby={modeGroupId}>
@@ -2372,8 +2482,8 @@ function MicMenu({
       <div className="dshvm-menu-sep" role="separator" />
       <div role="group" aria-labelledby={readGroupId}>
         <div id={readGroupId} className="dshvm-menu-label">{t('readAloudLabel')}</div>
-        {(['voice', 'always', 'off'] as const).map((m) =>
-          item('menuitemradio', read === m, t(m === 'voice' ? 'readAloudVoice' : m === 'always' ? 'readAloudAlways' : 'readAloudOff'), () => set('readAloud', m)),
+        {(Object.keys(speechModeLabels) as (keyof typeof speechModeLabels)[]).map((m) =>
+          item('menuitemradio', read === m, t(speechModeLabels[m]), () => set('readAloud', m)),
         )}
       </div>
       <div className="dshvm-menu-sep" role="separator" />
@@ -2400,6 +2510,7 @@ export function MicButton({
   /** B8：记录上一次渲染绑定的 sessionId，跨会话切换时先以旧 sid 完整退出。 */
   const prevSidRef = useRef<string | undefined>(sessionId)
   const engineRef = useRef<AsrEngine | null>(null)
+  const micResumeRef = useRef<AsrEngine | null>(null)
   /** M11：麦克风真正采音中标记（engine.start() 成功才置真）——按钮 pending→on
    *  的晋升门：权限框/getUserMedia 在途时 host 可能已确认活跃，但无麦。 */
   const micReadyRef = useRef(false)
@@ -2430,7 +2541,7 @@ export function MicButton({
   const manualHoldRef = useRef(false)
   /** 手动打断入口：enterMode 内定义 hardBreak 后写入，供手势直接调用（外放可靠打断）。 */
   const breakRef = useRef<(() => Promise<void>) | null>(null)
-  /** M2：隐藏 tab 时已暂停收音（可见时恢复）；隐私——避免后台持续录音。 */
+  /** 浏览器标签页或非持续模式隐藏时暂停，重新可见后恢复。 */
   const pausedForHiddenRef = useRef(false)
   /** 切标签页触发的在途定稿收口 Promise（快速切回时先等其落定再重启麦克风，防 start 推进 discardGen 冲掉定稿）。 */
   const hiddenFlushRef = useRef<Promise<unknown> | null>(null)
@@ -2461,7 +2572,7 @@ export function MicButton({
       autoSend: true,
       autoResume: false,
       mode: 'toggle',
-      readAloud: 'voice',
+      readAloud: 'tool',
       showCaptions: true,
       showStatusBar: true,
       // 批 7O（ADR-0006）：bootNow 兜底默认与 VOICE_SETTINGS_DEFAULTS 对齐为 detect。
@@ -2483,6 +2594,10 @@ export function MicButton({
       senseVoice: true,
     }
 
+  const hiddenPausesVoice = (): boolean =>
+    typeof document !== 'undefined' && document.hidden &&
+    (bootNow().mode !== 'toggle' || location.protocol !== 'dsh-app:')
+
   useVoiceCss()
 
   // bus.ui 镜像（仅关键字段变化才触发重渲染；电平高频更新不打扰）。
@@ -2495,7 +2610,7 @@ export function MicButton({
       bus.subscribe(({ active, ui: u }) => {
         // 按钮文案/常驻提示面依赖：active（提示面让位门）+ state/error/notice/mode/wakeWord/ttsNotice。
         // model 下载进度不在此列（按钮不渲染它；状态条有独立全量订阅）。
-        const key = `${active}|${u.state}|${u.error ?? ''}|${u.notice ?? ''}|${u.mode}|${u.wakeWord}|${u.ttsNotice ?? ''}|${u.playing}|${u.turn}|${u.sseDown}|${u.idleWarn}|${u.isSpeech}|${u.boot?.showStatusBar}`
+        const key = `${active}|${u.state}|${u.micMuted}|${u.error ?? ''}|${u.notice ?? ''}|${u.mode}|${u.wakeWord}|${u.ttsNotice ?? ''}|${u.playing}|${u.turn}|${u.sseDown}|${u.idleWarn}|${u.isSpeech}|${u.boot?.showStatusBar}`
         if (key === uiKeyRef.current) return
         uiKeyRef.current = key
         bumpUi((t) => t + 1)
@@ -2577,7 +2692,7 @@ export function MicButton({
       playing: bus.ui.playing,
       turn: bus.ui.turn,
       running: runningRef.current,
-      hidden: document.hidden,
+      hidden: hiddenPausesVoice(),
     })
 
   const clearIdle = (): void => {
@@ -2690,7 +2805,7 @@ export function MicButton({
         // Fix：先置 null 防重入，再异步 stop（stop 内部会阻止 handleAudio）
         if (engine) void engine.stop()
         bus.resetTelemetry() // P1-5：与 exitMode 同口径清埋点
-        bus.setUi({ state: 'idle', partial: '', levels: [], botLevels: [], error: null, model: null, ttsNotice: null, isSpeech: undefined })
+        bus.setUi({ state: 'idle', micMuted: false, partial: '', levels: [], botLevels: [], error: null, model: null, ttsNotice: null, isSpeech: undefined })
       }
     })
   }, [bus])
@@ -2869,6 +2984,7 @@ export function MicButton({
     cancelAutoSend()
     autoSendTimerRef.current = setTimeout(() => {
       autoSendTimerRef.current = null
+      if (bus.ui.micMuted) return
       const eng = engineRef.current
       // 用户仍在说话（30s 滚段后新段已开）→ 不发，文字留草稿，下一段定稿会重新调度。
       if (eng && (eng.state === 'speech' || eng.holding)) return
@@ -2981,7 +3097,7 @@ export function MicButton({
     }
     bus.resetTelemetry() // P1-5：退出清空埋点链
     // Minor#3：清 VAD 徽标（manual 模式冻结不复位会跨会话残留）。
-    bus.setUi({ state: 'idle', partial: '', levels: [], error: null, model: null, ttsNotice: null, isSpeech: undefined })
+    bus.setUi({ state: 'idle', micMuted: false, partial: '', levels: [], error: null, model: null, ttsNotice: null, isSpeech: undefined })
     // I2：打字退出（Q13 双通道不混入）只停 ASR/让出 host——keepAudio 跳过
     // doSkipAudio，不掐断 AI 朗读（用户只是想打字，没让 AI 闭嘴）。
     if (sid) await bus.exit(sid, reason === 'typing') // Fix：等待 host 退出完成，防 ASR 请求 403
@@ -3144,16 +3260,13 @@ export function MicButton({
       // 打断根治阶段二：hardBreak 由 isSpeech 连续前沿触发（RMS 快路径 + duck 探针
       // 移除后提炼为独立函数；行为保持不变）：
       // 1) 本地播放队列清空 + host TTS 队列 epoch++（静音）
-      // 2) 有 running 回合则 session.cancel({keepInbox:true})（取消生成、保新消息）
-      // 3) 半截标注由「转录区新消息续入」自然呈现（Q8 标注见 §8.5 收尾）
+      // 原 agent 回合继续执行；用户的定稿会按正常语音提交通道追加。
       const hardBreak = async (): Promise<void> => {
+        if (bus.ui.micMuted) return
         // 用户打断表示还要继续说：撤销这一轮的自然收尾及全部兜底计时（once 与 hold 等回复期间均支持）。
         // 必须早于 skipAudio 的同步通知；迟到/重复 tts-idle 不能重建 once 等待。
         const resumeOnce = (bootNow().mode === 'once' || bootNow().mode === 'hold') && onceRef.current !== null
         if (resumeOnce) { clearOnce(); resetIdle() }
-        // 立即停播 + 恢复音量：不等待慢操作（discardSegment 最多 5s、cancel 最多 3s）。
-        bus.skipAudio()
-        bus.unduckAudio()
         // Issue #15 I1：打断即取消 pending 自动发送 + 清提交在途标记——否则纠错
         // RTT（最坏 12s）内打断后旧文本被发出（幽灵提交，复核三条件全过）。文字留草稿。
         cancelAutoSend()
@@ -3161,29 +3274,13 @@ export function MicButton({
         correctCycleRef.current++ // R2 I-1：打断废当前纠错周期（旧周期 then 令牌失配即弃）
         // 批 5：真打断优先——清 backchannel 让位窗口，避免 1.5s 丢帧阻塞用户新回合播放。
         bus.setBackchannelHold(0)
-        // 立即取消当前回合（不等 cancelP/discardSegment）：否则其 3~5s 窗口内用户开口的
-        // 新回合会被迟到的 cancelTurn 误取消（打断+说话竞态）。
-        if (runningRef.current && sidRef.current) {
-          bus.cancelTurn(sidRef.current!)
-        }
-        // 双重奏根治：cancel 立即发出（不等 discardSegment）→ host epoch++ 停推，
-        // 缩短「skip 后旧回合帧继续到达」的窗口（在途旧帧由 client 拒绝线兜底丢弃）。
-        const cancelP = fetch(`${location.origin}${BASE_PATH}/cancel`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          // hold 按压中保留 host ASR 段（松手定稿续传前半句，防吃句）。
-          // reason=interrupt：host 据此可收口回合闸门（abandonTurn）——用户打断与
-          // 「停止朗读」靠它区分（两者 keepAsr 都可能是 true，载荷本身区分不了）。
-          body: cancelPayload({
-            sessionId: sidRef.current!,
-            keepAsr: engineRef.current?.holding === true,
-            reason: 'interrupt',
-          }),
-          signal: AbortSignal.timeout(3000),
-        }).catch(() => {
-          // cancel 路由不可达：本地已静音
-        })
-        // 异步清理：丢弃残余段（防残缺文本 autoSend）+ host 静音 + 取消回合。
+        const activeSession = sidRef.current
+        const cancelP = activeSession
+          ? bus.interruptSpeech(activeSession, bootNow().readAloud === 'tool' || engineRef.current?.holding === true)
+          : Promise.resolve()
+        if (!activeSession) bus.skipAudio()
+        bus.unduckAudio()
+        // 丢弃旧识别段，让 ASR 保存的起音补入新指令。
         // hold 按压中（含 toggle 模式按住 Ctrl）不丢弃：本段是用户明确要说的内容，
         // 打断只停 AI——否则按住说的前半句会被吃掉。
         if (resumeOnce) {
@@ -3229,6 +3326,7 @@ export function MicButton({
           // 判真实人声前沿；仅 AI 朗读中（bus.ui.playing）触发 hardBreak，
           // 防 TTS 回声被 VAD 误判为语音而自打断。
           onIsSpeech: (speech) => {
+            if (bus.ui.micMuted) return
             fixtureRecorder.noteIsSpeech(speech)
             // 手动打断模式（外放推荐）：不依赖 VAD 自动打断——外放回声会被 Silero VAD
             // 误判为语音导致自打断静音；打断改由显式手势触发。也不更新 isSpeech 徽标，
@@ -3323,7 +3421,7 @@ export function MicButton({
           onSessionExpired: async () => {
             // I4：仅当本 tab 仍处语音模式（local=on）才反抢；已被让出/退出时跟随 mode 广播
             // 静默退出，防多 tab 下 403→重入→403 乒乓抖振（TTS 反复被掐）。
-            if (localRef.current !== 'on') return false
+            if (localRef.current !== 'on' || bus.ui.micMuted) return false
             if (bus.isPreemptedByOther?.(sid)) return false
             // I3：2s 重入冷却——无退避时两个 local=on 的 tab 每拍 403 都反抢，
             // 互踢振荡直到某一方 mode 广播先落地；冷却把反抢频率压到 0.5Hz。
@@ -3331,9 +3429,9 @@ export function MicButton({
             lastReenterAt = Date.now()
             // 403 恢复：host 端活跃会话已变更（如被抢占/让出），尝试重新进入。
             bus.setUi({ error: t('sessionExpired') })
-            const reentered = await bus.enter(sid)
+            const reentered = await bus.enter(sid, true)
             if (!reentered.ok) {
-              bus.setUi({ error: t('sessionExpiredFail') })
+              if (localRef.current === 'on') bus.setUi({ error: t('sessionExpiredFail') })
             } else {
               bus.setUi({ error: null })
             }
@@ -3429,6 +3527,7 @@ export function MicButton({
         bus.setNotice(t(key as 'partialFail'))
       })
       engine.onLevel((l) => {
+        if (bus.ui.micMuted) return
         // 波形：14 根滚动条
         const cur = bus.ui.levels
         const next = cur.length < WAVE_BARS ? [...cur, l] : [...cur.slice(1), l]
@@ -3439,7 +3538,7 @@ export function MicButton({
         // engineRef.current 已置 null；迟到回调若继续写，会把旧会话的半句写进
         // 新会话草稿（退出后 state 为空串，wake 门恒真 + 无实例比对时必发生）。
         // 比对进入时捕获的引擎实例（本闭包的创建者），过期即整条忽略。
-        if (engineRef.current !== engine || onceRef.current) return
+        if (engineRef.current !== engine || onceRef.current || bus.ui.micMuted) return
         bus.setUi({ partial: text })
         // 空 partial（刚起口未解出字）直接返回——不剥 live 尾（批 3 复审 OQ-2：剥了下一拍
         // 又补回，输入框可见闪烁；host partial 为段内累计，空即当前段尚无文本）。
@@ -3482,7 +3581,7 @@ export function MicButton({
         // 静音到「发送阈值」（断句后额外等固定 AUTO_SEND_EXTRA_MS=1200ms，批 5 与 silenceMs 解耦）或按住 Ctrl / hold 松手才发，
         // 不再每段定稿立即发送（长句碎片化/丢字的根因）。
         // once 等待中关麦后迟到的定稿：这句话已经发出去了，之后的残段不再写草稿/发送。
-        if (onceRef.current) return
+        if (onceRef.current || bus.ui.micMuted) return
         resetIdle()
         submitInFlightRef.current = false // Issue #15 批 3（审查 I-2）：新段=新提交周期
         bus.setUi({ partial: '' }) // 定稿即清实时字幕（防旧 partial 遮蔽思考/朗读状态条）
@@ -3537,8 +3636,8 @@ export function MicButton({
             }
           }
         }
-        // 切标签页被动收口或当前页面处于后台：文字已稳妥进草稿并给出提示，绝不在后台自动发送半截句子。
-        if (meta?.flushed || (typeof document !== 'undefined' && document.hidden)) {
+        // 切页被动收口仅保留草稿。桌面端持续聆听在后台也能提交正常定稿。
+        if (meta?.flushed || hiddenPausesVoice()) {
           cancelAutoSend()
           bus.setNotice(t('tabSwitchFlushedNotice'))
           return
@@ -3561,7 +3660,7 @@ export function MicButton({
         // 累积模式：静音到点才发（期间再开口 → onState('speech') → cancelAutoSend 继续累积）。
         scheduleAutoSend()
       })
-      bus.setUi({ state: 'idle', partial: '', levels: [], botLevels: [], error: null, model: null, ttsNotice: null })
+      bus.setUi({ state: 'idle', micMuted: false, partial: '', levels: [], botLevels: [], error: null, model: null, ttsNotice: null })
       if (!mountedRef.current) {
         engineRef.current = null
         void bus.exit(sid)
@@ -3894,13 +3993,14 @@ export function MicButton({
         return
       }
       const eng = engineRef.current
-      if (e.key === 'Control' && !e.shiftKey && !e.altKey && !e.metaKey && !e.repeat && eng && (!onceRef.current || bootNow().mode === 'once')) {
+      if (e.key === 'Control' && !e.shiftKey && !e.altKey && !e.metaKey && !e.repeat && eng && !bus.ui.micMuted && (!onceRef.current || bootNow().mode === 'once')) {
         // 单独 Ctrl 按下：记录起点；hold 模式起 220ms 定时器（兼顾防吃词与防组合键误触），toggle 模式延迟到 keyup 判定。
         ctrlHoldStart = Date.now()
         otherKeyDuringCtrl = false
         if (bootNow().mode === 'hold') {
           ctrlTimer = setTimeout(() => {
             ctrlTimer = null
+            if (bus.ui.micMuted) return
             holdCtrlRef.current = true
             setHolding(true)
             eng.beginHeld()
@@ -3935,6 +4035,7 @@ export function MicButton({
       // （原 keydown 立即 forceSend 会让 Ctrl+C/V/W 等组合误发半句）。
       if (
         bootNow().mode !== 'hold' &&
+        !bus.ui.micMuted &&
         !manualHoldRef.current &&
         !otherKeyDuringCtrl &&
         ctrlHoldStart > 0 &&
@@ -3972,14 +4073,14 @@ export function MicButton({
       if (!(target instanceof HTMLTextAreaElement || target.isContentEditable)) return
       // I18：排除设置卡片内部的可编辑元素，避免在设置页编辑词表/输入框误退语音模式。
       if (target.closest?.('[data-dshvm-settings]')) return
-      if (localRef.current !== 'on') return
+      if (localRef.current !== 'on' || bus.ui.micMuted) return
       void exitModeRef.current('typing')
     }
     window.addEventListener('input', onInput, true)
     return () => window.removeEventListener('input', onInput, true)
   }, [])
 
-  // 收尾兜底：Escape 停止朗读/放弃当前段；切走标签页/隐藏文档时取消（防持续收音）。
+  // Escape 停止朗读或放弃当前段；浏览器切页时暂停收音。
   // A4 审计 Important：此前只在 hold 模式生效，toggle/once 下键盘无法 Esc 退出或停朗读。
   // 现在任意模式：先停朗读（skipAudio 幂等），hold 再放弃当前段；连按两次则退出语音模式。
   const escAtRef = useRef(0)
@@ -4008,7 +4109,8 @@ export function MicButton({
       escAtRef.current = now
     }
     const onVisibility = (): void => {
-      if (document.hidden) {
+      if (bus.ui.micMuted) return
+      if (hiddenPausesVoice()) {
         if (localRef.current === 'on' && engineRef.current && !onceRef.current) {
           // M2 + Loop3 #4：隐藏 tab 立即同步关闭硬件麦克风（隐私），若有未说完的语音段或在途定稿
           // 则先完成一次有界定稿回填草稿再清场，避免切页查资料丢整句；可见时等待收口落定后恢复。
@@ -4042,10 +4144,10 @@ export function MicButton({
               if (hiddenFlushRef.current === p) hiddenFlushRef.current = null
             })
         }
-      } else if (pausedForHiddenRef.current && localRef.current === 'on') {
+      } else if (!document.hidden && pausedForHiddenRef.current && localRef.current === 'on') {
         const waitFlush = hiddenFlushRef.current
         const resumeMic = (): void => {
-          if ((typeof document !== 'undefined' && document.hidden) || !pausedForHiddenRef.current || localRef.current !== 'on') return
+          if (document.hidden || !pausedForHiddenRef.current || localRef.current !== 'on' || bus.ui.micMuted) return
           pausedForHiddenRef.current = false
           void engineRef.current?.start().catch(() => {
             // I3：无手势恢复失败（Safari/iOS）→ 完整退出语音模式（停 ASR + 让出 host）。
@@ -4131,7 +4233,9 @@ export function MicButton({
   const showTurn =
     onceWaiting ||
     (bootNow().showStatusBar === false && bus.ui.state !== 'speech' && (bus.ui.playing || bus.ui.turn === 'agent-speaking'))
-  const label = on && showTurn
+  const label = on && bus.ui.micMuted
+    ? t('micMuted')
+    : on && showTurn
     ? bus.ui.playing
       ? t('reading')
       : t('thinking')
@@ -4282,6 +4386,7 @@ export function MicButton({
     // click，残留标记会误抑制之后的正常左键 click）。
     auxClickRef.current = auxClickPending(e.button, { mac: IS_MAC, ctrlKey: e.ctrlKey })
     if (!isPrimaryPress(e.button, { mac: IS_MAC, ctrlKey: e.ctrlKey })) return
+    if (localRef.current === 'on' && bus.ui.micMuted) return
     lockSelection()
     holdPtrRef.current = { t: Date.now(), y: e.clientY, id: e.pointerId, button: e.button }
     ;(e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId)
@@ -4477,8 +4582,47 @@ export function MicButton({
   // 纯提示（notice/sse/idle/tts，非错误）用中性色，红色只留给错误。
   const micHintInfo = !bus.ui.error && micHint !== ''
 
+  const toggleInputMute = async (): Promise<void> => {
+    const engine = engineRef.current
+    if (!engine || localRef.current !== 'on' || onceRef.current) return
+    if (!bus.ui.micMuted) {
+      cancelAutoSend()
+      cancelPendingSubmit()
+      submitInFlightRef.current = false
+      correctCycleRef.current++
+      pausedForHiddenRef.current = false
+      clearBreakTimer()
+      holdCtrlRef.current = false
+      manualHoldRef.current = false
+      toggleHoldRef.current = false
+      setHolding(false)
+      isSpeechTrueCount = 0
+      isSpeechFalseRun = 0
+      bus.setUi({ micMuted: true, state: 'idle', levels: [], partial: '', isSpeech: undefined })
+      await engine.stop()
+      return
+    }
+    if (micResumeRef.current === engine || hiddenPausesVoice()) return
+    micResumeRef.current = engine
+    try {
+      await engine.start()
+      if (engineRef.current !== engine || localRef.current !== 'on') return
+      if (hiddenPausesVoice()) {
+        await engine.stop()
+        return
+      }
+      bus.setUi({ micMuted: false, error: null })
+      resetIdle()
+    } catch {
+      if (engineRef.current === engine) bus.setUi({ error: t('micUnavailable') })
+    } finally {
+      if (micResumeRef.current === engine) micResumeRef.current = null
+    }
+  }
+
   // 按钮形态（CSS 按 data-state 着色）：按住 > 朗读 > once 收尾/等待 > 语音中 > 进入中 > 关。
-  const visual: 'off' | 'pending' | 'on' | 'hold' | 'holding' | 'reading' | 'waiting' | 'ending' = holding
+  const inputVisual = bus.ui.micMuted ? 'muted' : holdMode ? 'hold' : 'on'
+  const visual: 'off' | 'pending' | 'on' | 'muted' | 'hold' | 'holding' | 'reading' | 'waiting' | 'ending' = holding
     ? 'holding'
     : bus.ui.playing
       ? 'reading'
@@ -4487,9 +4631,7 @@ export function MicButton({
         : on && onceWaiting
           ? 'waiting'
           : on
-            ? holdMode
-              ? 'hold'
-              : 'on'
+            ? inputVisual
             : local === 'pending'
               ? 'pending'
               : 'off'
@@ -4574,6 +4716,8 @@ export function MicButton({
     ? String(bus.ui.error)
     : reading
       ? t('stopReading')
+      : on && bus.ui.micMuted
+        ? t('micMuted')
       : on
         ? `${
             holdMode
@@ -4612,7 +4756,7 @@ export function MicButton({
               void exitModeRef.current('manual')
               return
             }
-            if (holdMode && !readingOutside()) {
+            if (holdMode && !readingOutside() && !bus.ui.micMuted) {
               if (e.detail !== 0) return
             }
             toggle()
@@ -4682,6 +4826,19 @@ export function MicButton({
             </span>
           )}
         </button>
+        {on && !onceWaiting && (
+          <button
+            type="button"
+            className="dshvm-mute"
+            data-dshvm="mic-mute"
+            aria-label={t('muteMic')}
+            aria-pressed={bus.ui.micMuted}
+            title={bus.ui.micMuted ? t('unmuteMic') : t('muteMic')}
+            onClick={() => void toggleInputMute()}
+          >
+            {bus.ui.micMuted ? t('unmuteMic') : t('muteMic')}
+          </button>
+        )}
         {scope && (
           <button
             ref={moreBtnRef}
@@ -4808,7 +4965,9 @@ export function VoiceStatusBar({ bus, sessionId }: StatusBarProps): React.ReactE
 
   const manualBargeIn = b.ui.boot?.bargeInMode === 'manual' || b.ui.bargeInDetectFallback === true
   const stateText =
-    b.ui.state === 'loading-model'
+    b.ui.micMuted
+      ? t('micMuted')
+      : b.ui.state === 'loading-model'
       ? t('loadingModel')
       : b.ui.state === 'transcribing'
         ? transcribingSec >= 2
@@ -4875,7 +5034,9 @@ export function VoiceStatusBar({ bus, sessionId }: StatusBarProps): React.ReactE
     ? b.ui.error
     : b.ui.sseDown
       ? t('sseReconnect')
-      : b.ui.state === 'loading-model' || b.ui.model
+      : b.ui.micMuted
+        ? stateText
+        : b.ui.state === 'loading-model' || b.ui.model
         ? b.ui.model
           ? `${t('loadingModel')} ${b.ui.model.file} ${b.ui.model.percent}%`
           : stateText
@@ -4894,7 +5055,7 @@ export function VoiceStatusBar({ bus, sessionId }: StatusBarProps): React.ReactE
                     : b.ui.ttsNotice
                       ? b.ui.ttsNotice
                       : stateText
-  const showAecBadge = b.ui.aecOff === true && b.ui.boot?.bargeInMode !== 'manual'
+  const showAecBadge = !b.ui.micMuted && b.ui.aecOff === true && b.ui.boot?.bargeInMode !== 'manual'
   const hasBadges = b.ui.isSpeech === true || Boolean(b.ui.ttsNotice) || showAecBadge
 
   return (
@@ -4976,6 +5137,7 @@ export function VoiceStatusBar({ bus, sessionId }: StatusBarProps): React.ReactE
         >
           {b.ui.error ||
             (b.ui.sseDown ? t('sseReconnect') : '') ||
+            (b.ui.micMuted ? stateText : '') ||
             b.ui.notice ||
             (b.ui.idleWarn ? t('idleWarn30s') : '') ||
             (b.ui.state === 'transcribing' ? t('recognizing') : stateText)}

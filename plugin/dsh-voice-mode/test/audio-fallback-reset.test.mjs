@@ -18,7 +18,7 @@ ok(/const buf = await ctx!\.decodeAudioData\([^\n]*\n\s*decodeFailStreak = 0/.te
 ok(/resetFallback\(\): void/.test(src) && /resetFallback\(\) \{\s*fallback = false\s*decodeFailStreak = 0/.test(src), '缺 resetFallback 实现')
 const open = src.indexOf("source.addEventListener('open'")
 ok(src.slice(open, open + 200).includes('engine.resetFallback()'), 'SSE open 未复位')
-ok(/async enter\(sessionId\) \{\s*engine\.resetFallback\(\)/.test(src), 'enter 未复位')
+ok(/async enter\(sessionId,\s*recover\) \{\s*engine\.resetFallback\(\)/.test(src), 'enter 未复位')
 ok(/async exit\(sessionId, keepAudio\?: boolean\) \{\s*engine\.resetFallback\(\)/.test(src), 'exit 未复位')
 ok(src.includes('fallbackBusy'), '一次性降级期间缺并发守卫')
 console.log(`audio-fallback-reset：${n} 项通过，0 项失败`)

@@ -5,16 +5,16 @@
  */
 import assert from 'node:assert/strict'
 import { fork } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 import { resolveNativeRuntime, NATIVE_RUNTIME_UNAVAILABLE, NativeRuntimeUnavailableError } from '../src/tts-runtime.ts'
 
 let n = 0
 const t = (name, fn) => { fn(); n++; console.log(`  ✓ ${name}`) }
-const base = { ELECTRON_RUN_AS_NODE: '1', PATH: '/bin', KEEP: 'x' }
+const base = { ELECTRON_RUN_AS_NODE: '1', PATH: '/bin', KEEP: 'x', DSH_HOME: join(tmpdir(), 'dsh-tts-test-nonexistent') }
 
 t('非 Electron 宿主：沿用 process.execPath（不探测、不改环境）', () => {
   let probed = false
@@ -51,6 +51,30 @@ t('Electron 宿主：DSHVM_NODE 无效则回退 PATH', () => {
   })
   assert.equal(r.execPath, '/usr/bin/node')
 })
+t('Electron 桌面端：优先使用 DeepSeek 用户目录中的独立 Node.js，失败才查 PATH', () => {
+  const dshHome = mkdtempSync(join(tmpdir(), 'dsh-tts-runtime-'))
+  const localNode = join(dshHome, 'runtimes', 'node', 'bin',
+    process.platform === 'win32' ? 'node.exe' : 'node')
+  try {
+    mkdirSync(dirname(localNode), { recursive: true })
+    writeFileSync(localNode, '')
+    const env = { ...base, DSH_HOME: dshHome, DSHVM_NODE: '/bad' }
+    const seen = []
+    const r = resolveNativeRuntime({
+      electron: true, env,
+      probe: (command) => { seen.push(command); return command === localNode ? localNode : null },
+    })
+    assert.equal(r.execPath, localNode)
+    assert.deepEqual(seen, ['/bad', localNode])
+    const fallback = resolveNativeRuntime({
+      electron: true, env,
+      probe: (command) => command === 'node' ? '/usr/bin/node' : null,
+    })
+    assert.equal(fallback.execPath, '/usr/bin/node')
+  } finally {
+    rmSync(dshHome, { recursive: true, force: true })
+  }
+})
 t('Electron 宿主且找不到真 Node：返回 null（调用方抛出可操作的提示）', () => {
   assert.equal(resolveNativeRuntime({ electron: true, env: base, probe: () => null }), null)
   assert.match(NATIVE_RUNTIME_UNAVAILABLE, /Node\.js >= 18/)
@@ -62,7 +86,7 @@ t('默认探测器：本测试进程自身是真 Node，可被探测到（走真
   assert.equal(r.execPath, process.execPath)
 })
 t('默认探测器：不存在的路径返回 null', () => {
-  assert.equal(resolveNativeRuntime({ electron: true, env: { PATH: '/nonexistent', DSHVM_NODE: '/nonexistent/node' } }), null)
+  assert.equal(resolveNativeRuntime({ electron: true, env: { ...base, PATH: '/nonexistent', DSHVM_NODE: '/nonexistent/node' } }), null)
 })
 t('NativeRuntimeUnavailableError：稳定错误码 kokoro_needs_node + 英文机器消息（UI 文案由客户端按语言翻译）', () => {
   const e = new NativeRuntimeUnavailableError()

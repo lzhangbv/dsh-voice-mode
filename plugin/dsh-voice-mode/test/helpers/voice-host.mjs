@@ -8,7 +8,7 @@ import { EventEmitter } from 'node:events'
 import assert from 'node:assert/strict'
 export const tick = async () => { for (let i = 0; i < 20; i++) await Promise.resolve() }
 export const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r }); return { promise, resolve } }
-export async function voiceHost() {
+export async function voiceHost({ readAloud = 'always', conditionalTools = true } = {}) {
   const tmp = mkdtempSync(join(tmpdir(), 'voice-focus-'))
   const jobs = []
   globalThis.__voiceJobs = jobs
@@ -29,12 +29,19 @@ export async function voiceHost() {
       b.onLoad({filter:/.*/,namespace:'stub'}, args=>({contents:stubs[args.path],loader:'js'}))
     }}] })
   const { apply, TtsQueue } = await import(pathToFileURL(outfile))
-  const routes = new Map(), hooks = new Map(), disposers = []
+  const routes = new Map(), hooks = new Map(), tools = new Map(), contexts = new Map(), disposers = []
   apply({
     effect(fn){const d=fn(); if(typeof d==='function') disposers.push(d); return d},
     on(name,fn){hooks.set(name,fn);return ()=>{}},
-    get(name){if(name==='sessions') return {get:id=>({id})}},
-    settings:{register(){return {get:()=>({readAloud:'always',ttsEngine:'edge'}),watch:()=>()=>{}}}},
+    get(name){
+      if(name==='sessions') return {get:id=>({id})}
+      if(name==='systemPrompt') return {context: context => contexts.set(context.name, context)}
+    },
+    settings:{register(){return {get:()=>({readAloud,ttsEngine:'edge'}),watch:()=>()=>{}}}},
+    tools:{
+      ...(conditionalTools ? { resolve() {} } : {}),
+      register(tool, options){tools.set(tool.name,{tool,options});return ()=>tools.delete(tool.name)},
+    },
     webServer:{register(r){routes.set(r.path,r.handler);return ()=>routes.delete(r.path)}},
   }, {enabled:true,cacheDir:tmp,ttsEngine:'edge',allowLan:false,allowCustomModelHost:false})
   function request(path, body, method='POST') {
@@ -53,10 +60,10 @@ export async function voiceHost() {
   const stream = tab => request('/voice-mode/stream?tabId='+tab,undefined,'GET')
   const observer=stream('observer')
   const events=()=>observer.res.blocks.flatMap(s=>{const m=/event: ([^\n]+)\ndata: (.*)/.exec(s);return m?[{type:m[1],...JSON.parse(m[2])}]:[]})
-  const pre=(sid,turn,step=1)=>hooks.get('agent/pre-step')({agent:{id:sid},turn,step},()=>{})
+  const pre=(sid,turn,step=1,messages=[])=>hooks.get('agent/pre-step')({agent:{id:sid},turn,step,messages},()=>{})
   const tap=(sid,inner)=>hooks.get('llm/stream')({sessionId:sid},()=>inner)
   const speak=async(sid,text)=>{for await(const _ of tap(sid,(async function*(){yield {type:'text-delta',text}})())){} await tick()}
-  return {TtsQueue,jobs,post,stream,events,pre,tap,speak,hooks,
+  return {TtsQueue,jobs,post,stream,events,pre,tap,speak,hooks,tools,contexts,
     async close(){for(const j of jobs)j.resolve();await tick();for(const d of disposers.reverse())d();await tick();rmSync(tmp,{recursive:true,force:true});delete globalThis.__voiceJobs},
   }
 }

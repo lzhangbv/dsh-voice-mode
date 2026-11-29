@@ -29,7 +29,18 @@ const EN =
   'If the user interrupts while you are being read aloud (even with a short acknowledgment like "uh-huh" or "yeah"), stop the current sentence immediately and yield the turn; ' +
   'leave a pause after answering and never ask two questions in a row; when the user is silent, do not bring up a new topic on your own.'
 
-export const spokenPrompt = (lang: PromptLang): string => (lang === 'en' ? EN : ZH)
+const TOOL_ZH = '【实时语音】用户听到的是你交给 speak 工具的内容。需要口头回应、询问关键细节、报告进展或汇报已经确认的结果时，可以调用 speak 说一两句。你可以安静地执行工作，语音播放会独立进行。普通文字回复可以正常使用代码、Markdown 和完整细节。遇到语音转写歧义时，结合任务判断，只有歧义会改变下一步动作时才追问。'
+const TOOL_EN = '[Live voice] The user hears the text you send to the speak tool. Call it for a short audible answer, a necessary clarification, useful progress, or a confirmed result. You may work quietly. Playback runs independently while you work. Write ordinary text responses with whatever code, Markdown, and detail the task requires. Resolve transcription ambiguity from the task context and ask only if it would change your next action.'
+
+export const spokenPrompt = (lang: PromptLang, useSpeechTool = false): string => {
+  if (useSpeechTool) return lang === 'en' ? TOOL_EN : TOOL_ZH
+  return lang === 'en' ? EN : ZH
+}
+
+export const endVoicePrompt = (lang: PromptLang): string =>
+  lang === 'en'
+    ? 'When the user asks to end the voice conversation, call end_voice_session immediately and confirm briefly in chat. Treat a standalone “hang up” or “end” in a conversational closing as a request to end voice mode. Requests to stop a task are handled through ordinary task controls. Continue any existing work unless the user also asks to stop it.'
+    : '用户说「结束语音对话」「挂断」或在收尾时单独说「结束」，立即调用 end_voice_session，然后在聊天中简短确认。要求停止某个任务时，按正常任务控制处理。除非用户也要求停工，已有任务继续执行。'
 
 /** 把客户端上报的界面语言归并为 PromptLang：以 zh 开头 → zh；其它非空 → en；缺失/非法 → zh（旧客户端兼容）。 */
 export function normalizePromptLang(raw: unknown): PromptLang {

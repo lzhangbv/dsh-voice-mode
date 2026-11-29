@@ -190,10 +190,10 @@ await t('Config 数值字段与 settings schema 同界', () => {
 })
 
 console.log('M15 turnGen 随回合表一并清理')
-await t('clearTurnState 同时清 turnStates 与 turnGen，三处收尾都走它', () => {
+await t('clearTurnState 同时清 turnStates 与 turnGen，退出和被抢占都走它', () => {
   assert.ok(/const clearTurnState = /.test(indexSrc), '缺 clearTurnState 助手')
   const uses = indexSrc.match(/clearTurnState\((?:sid|previous|sessionId)\)/g) ?? []
-  assert.equal(uses.length, 3, `clearTurnState 应覆盖 退出/让出/被抢占 三处，实际 ${uses.length}`)
+  assert.equal(uses.length, 2, `clearTurnState 应覆盖共用退出路径和被抢占，实际 ${uses.length}`)
   // 三处旧写法（setTurn + turnStates.delete 成对）不得残留
   const leftovers = indexSrc.match(/turnStates\.delete\(/g) ?? []
   assert.equal(leftovers.length, 1, `turnStates.delete 应只在 clearTurnState 内出现一次，实际 ${leftovers.length}`)

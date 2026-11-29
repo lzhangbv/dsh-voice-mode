@@ -154,9 +154,15 @@ try {
     // 新建会话后可能再弹一次预览公告：先关掉，否则遮罩挡住点击
     // 宿主的预览公告遮罩（role=presentation）可能盖住输入区——直接向按钮派发 contextmenu（等同鼠标右键）
     await page.$eval('[data-dshvm="mic"]', (el) => el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 })))
-    const menuItems = await page.waitForSelector('.dshvm-menu', { timeout: 3000 }).then(() => page.$$eval('.dshvm-menu [role^="menuitem"]', (els) => els.length)).catch(() => 0)
-    if (menuItems === 9) console.log('  ✓ 右键快捷设置菜单（9 项）')
-    else { console.error(`  ✗ 右键菜单未出现或项数不对（${menuItems}）`); failed = true }
+    const menu = page.locator('.dshvm-menu')
+    await menu.waitFor({ timeout: 3000 }).catch(() => {})
+    const radios = await menu.getByRole('menuitemradio').count()
+    const checkboxes = await menu.getByRole('menuitemcheckbox').count()
+    const onDemand = await menu.getByRole('menuitemradio', {
+      name: wantZh ? '由 Agent 按需开口' : 'Speak when the agent chooses',
+    }).count()
+    if (radios === 7 && checkboxes === 3 && onDemand === 1) console.log('  ✓ 右键快捷设置菜单（含按需开口）')
+    else { console.error(`  ✗ 右键菜单选项不符（单选 ${radios}，复选 ${checkboxes}，按需开口 ${onDemand}）`); failed = true }
     if (process.env.DSHVM_SHOT) {
       await page.screenshot({ path: join(process.env.DSHVM_SHOT, `mic-menu-${browserLocale}.png`) })
     }
