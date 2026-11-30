@@ -51,6 +51,7 @@ export interface VoiceSettingsValue {
   idleTimeoutMinutes: number
   modelHost: string
   autoSend: boolean
+  autoSendDelayMs: number
   autoResume: boolean
   mode: 'toggle' | 'hold' | 'once'
   readAloud: 'voice' | 'always' | 'off'
@@ -100,6 +101,7 @@ export interface Config {
   silenceMs: number
   idleTimeoutMinutes: number
   autoSend: boolean
+  autoSendDelayMs: number
   autoResume: boolean
   mode: 'toggle' | 'hold' | 'once'
   readAloud: 'voice' | 'always' | 'off'

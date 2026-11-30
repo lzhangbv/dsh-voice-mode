@@ -844,6 +844,7 @@ function createAsrEngine(config, sessionId) {
   let detectSent = 0;
   let detectInFlight = false;
   let detectGeneration = 0;
+  let detectPlaybackEpoch;
   const salvageEnabled = config.bargeInSalvage !== false;
   let preRoll = [];
   let preRollMs = 0;
@@ -934,6 +935,7 @@ function createAsrEngine(config, sessionId) {
     if (total - from2 <= 0) return;
     const samples = sliceSince(from2);
     const epoch = segmentEpoch;
+    const playbackEpoch = config.playbackEpoch?.();
     partialInFlight = true;
     try {
       let res = await fetch(asrUrl(false, from2, epoch), {
@@ -1020,12 +1022,14 @@ function createAsrEngine(config, sessionId) {
       }
       uploadedSamples = Math.max(uploadedSamples, from2 + samples.length);
       partialFailStreak = 0;
-      if (out.isSpeech !== void 0) deliverIsSpeech(out.isSpeech);
+      if (out.isSpeech !== void 0 && !(config.isPlayingRaw?.() ?? config.isPlaying?.())) deliverIsSpeech(out.isSpeech);
       if (epoch !== segmentEpoch || !active) return;
       if (state === "loading-model") setState("speech");
-      emit(partialListeners, wakeConsumed ? stripWakePrefix(out.text ?? "", wakeWord) : out.text ?? "");
+      emit(partialListeners, wakeConsumed ? stripWakePrefix(out.text ?? "", wakeWord) : out.text ?? "", {
+        speechConfirmed: out.speechConfirmed
+      });
       if (config.backchannelYield !== false && // 默认 true（I10 豁免）；显式 false 时跳过
-      speechActive && (config.isPlaying?.() ?? false) && matchBackchannel(out.text ?? "")) {
+      playbackEpoch === config.playbackEpoch?.() && speechActive && (config.isPlaying?.() ?? false) && matchBackchannel(out.text ?? "")) {
         yieldedSegment = true;
         config.onBackchannel?.();
       }
@@ -1052,12 +1056,14 @@ function createAsrEngine(config, sessionId) {
     const samples = sliceChunks(detectChunks, detectSent);
     const epoch = segmentEpoch;
     const gen = detectGeneration;
+    const playbackEpoch = config.playbackEpoch?.();
     detectInFlight = true;
     const sentAt = Date.now();
     const reqBodyStartWall = sentAt - samples.length / SAMPLE_RATE2 * 1e3;
     let rttMs = -1;
     try {
-      const res = await fetch(asrUrl(false, detectSent, epoch) + "&vadOnly=1", {
+      const playbackQuery = playbackEpoch === void 0 ? "" : `&playbackEpoch=${playbackEpoch}`;
+      const res = await fetch(asrUrl(false, detectSent, epoch) + "&vadOnly=1" + playbackQuery, {
         method: "POST",
         headers: { "content-type": "application/octet-stream" },
         body: samples.buffer,
@@ -1074,7 +1080,8 @@ function createAsrEngine(config, sessionId) {
       const out = await res.json();
       if (epoch !== segmentEpoch || gen !== detectGeneration) return;
       const rawNow = config.isPlayingRaw ? config.isPlayingRaw() : config.isPlaying?.() ?? false;
-      if (out.isSpeech === true && preRollSeedWall === null && rawNow && reqBodyStartWall >= rawPlayingSinceWall) {
+      const samePlayback = playbackEpoch === void 0 || rawNow && playbackEpoch === config.playbackEpoch?.();
+      if (samePlayback && out.isSpeech === true && preRollSeedWall === null && rawNow && reqBodyStartWall >= rawPlayingSinceWall) {
         preRollSeedWall = reqBodyStartWall - 250;
       }
       detectFailStreak = 0;
@@ -1083,7 +1090,7 @@ function createAsrEngine(config, sessionId) {
         detectSent -= detectChunks[0].length;
         detectChunks.shift();
       }
-      if (out.isSpeech !== void 0) deliverIsSpeech(out.isSpeech);
+      if (samePlayback && out.isSpeech !== void 0) deliverIsSpeech(out.isSpeech);
     } catch {
       if (++detectFailStreak >= 3) emit(noticeListeners, "detectFail");
     } finally {
@@ -1329,6 +1336,7 @@ function createAsrEngine(config, sessionId) {
             return;
           }
           if (wasHoldTrimmed) emit(noticeListeners, "holdTrimmedNotice");
+          if (out.speechConfirmed !== void 0) meta.speechConfirmed = out.speechConfirmed;
           settle({ text: finalText, meta });
         } else {
           settle(null);
@@ -1393,6 +1401,14 @@ function createAsrEngine(config, sessionId) {
       }
     }
     const rawNow = config.isPlayingRaw ? config.isPlayingRaw() : playingNow;
+    const playbackEpoch = config.playbackEpoch?.();
+    const playbackChanged = playbackEpoch !== detectPlaybackEpoch;
+    if (playbackChanged) {
+      detectPlaybackEpoch = playbackEpoch;
+      detectChunks = [];
+      detectSent = 0;
+      detectGeneration++;
+    }
     const gateRatio = Math.pow(10, (config.echoGateDb ?? 6) / 20);
     const peakDecay = Math.pow(0.9, durationMs / 64);
     const floorAlpha = 1 - Math.pow(0.98, durationMs / 64);
@@ -1437,7 +1453,7 @@ function createAsrEngine(config, sessionId) {
         }
       }
     }
-    if (rawNow !== wasPlaying) {
+    if (rawNow !== wasPlaying || playbackChanged) {
       wasPlaying = rawNow;
       if (rawNow) rawPlayingSinceWall = Date.now() - durationMs;
       preRollSeedWall = null;
@@ -2271,6 +2287,7 @@ var zh = {
   correctFixing: "\u7EA0\u9519\u4E2D\u2026",
   correctAbandoned: "\u5DF2\u4FDD\u7559\u539F\u6587\u5728\u8349\u7A3F",
   backchannelDropped: "\u5DF2\u5FFD\u7565\u9644\u548C\u8BCD\uFF0C\u4E0D\u53D1\u9001",
+  unconfirmedSpeechNotice: "\u672A\u68C0\u6D4B\u5230\u8DB3\u591F\u7684\u4EBA\u58F0\uFF0C\u5DF2\u5FFD\u7565\u8FD9\u6BB5\u8F6C\u5199",
   buttonLoading: "\u52A0\u8F7D\u4E2D\u2026",
   buttonListening: "\u8046\u542C\u4E2D",
   holdToTalk: "\u6309\u4F4F\u8BF4\u8BDD",
@@ -2487,10 +2504,11 @@ var zh = {
   unitMs: "\u6BEB\u79D2",
   unitMin: "\u5206\u949F",
   unitDb: "\u5206\u8D1D",
-  descSilence: "\u8BF4\u5B8C\u6574\u4E00\u53E5\u7684\u9759\u97F3\u505C\u987F\u6BEB\u79D2\u6570\uFF08\u9ED8\u8BA4 1500 \u6BEB\u79D2\uFF0C\u7ED9\u601D\u8003\u505C\u987F\u7559\u7A7A\u95F4\uFF1B\u81F3\u5C11 250ms \u8BED\u97F3\u624D\u5224\u53E5\uFF0C\u9632\u77ED\u4FC3\u566A\u58F0\u8BEF\u89E6\u53D1\uFF09",
+  descSilence: "\u8BF4\u5B8C\u6574\u4E00\u53E5\u7684\u9759\u97F3\u505C\u987F\u6BEB\u79D2\u6570\uFF08\u9ED8\u8BA4 500 \u6BEB\u79D2\uFF1B\u81F3\u5C11 250ms \u8BED\u97F3\u624D\u5224\u53E5\uFF0C\u9632\u77ED\u4FC3\u566A\u58F0\u8BEF\u89E6\u53D1\uFF09",
   descIdle: "\u65E0\u6D3B\u52A8\u81EA\u52A8\u9000\u51FA\u8BED\u97F3\u6A21\u5F0F\u7684\u5206\u949F\u6570\uFF08\u9ED8\u8BA4 5\uFF1B\u9000\u51FA\u524D 30 \u79D2\u4F1A\u6709\u5012\u6570\u9884\u8B66\uFF09",
   descModelHost: "ASR \u6A21\u578B\u4E0B\u8F7D\u6E90\uFF08\u5B98\u65B9\u6E90 / \u56FD\u5185\u955C\u50CF\uFF0C\u6216\u9009\u300C\u81EA\u5B9A\u4E49\u300D\u586B\u4EFB\u610F\u955C\u50CF\uFF09",
   descAutoSend: "\u9759\u97F3\u5230\u70B9\u81EA\u52A8\u53D1\u9001\uFF08\u8FDE\u7EED\u591A\u6BB5\u62FC\u6210\u4E00\u6761\uFF1B\u5173=\u53EA\u8FDB\u8349\u7A3F\uFF1B\u8BF4\u8BDD\u8FC7\u7A0B\u4E2D\u6309\u4F4F Ctrl \u53EF\u7ACB\u5373\u53D1\u9001\uFF0Chold \u6A21\u5F0F\u677E\u624B\u5373\u53D1\u9001\uFF09",
+  descAutoSendDelay: "\u8BED\u97F3\u5B9A\u7A3F\u540E\u81EA\u52A8\u53D1\u9001\u524D\u7684\u989D\u5916\u7B49\u5F85\uFF08\u6BEB\u79D2\uFF09\u3002\u8BBE\u4E3A 0 \u53EF\u8DF3\u8FC7\u8FD9\u6BB5\u7B49\u5F85\u3002\u4E0B\u6B21\u8FDB\u5165\u8BED\u97F3\u6A21\u5F0F\u65F6\u751F\u6548\u3002",
   // 批 7N 重做 5/5：明确「开启后下次进入语音会话即生效」——消除「点完为何不立即恢复」的预期差。
   descAutoResume: "\u5207\u6362\u56DE\u4E0A\u6B21\u8BED\u97F3\u4F1A\u8BDD\u65F6\u81EA\u52A8\u6062\u590D\u8BED\u97F3\u6A21\u5F0F\uFF08\u9ED8\u8BA4\u5173\uFF1B\u5F00\u542F\u540E\u4E0B\u6B21\u8FDB\u5165\u8BED\u97F3\u4F1A\u8BDD\u5373\u751F\u6548\u2014\u2014\u81EA\u52A8\u8FDB\u5165\u8BED\u97F3\u6A21\u5F0F + \u6062\u590D\u4E0A\u6B21\u4F1A\u8BDD\uFF1B\u5173\u95ED\u5219\u9700\u624B\u52A8\u6309 Ctrl+Shift+V \u91CD\u65B0\u8FDB\u5165\uFF09",
   descSpokenFormat: "\u8BED\u97F3\u4F1A\u8BDD\u6CE8\u5165\u53E3\u8BED\u5316\u63D0\u793A\u8BCD\uFF08\u56DE\u590D\u53E3\u8BED\u5316\u3001\u77ED\u53E5\u3001\u4E0D\u7528 Markdown \u6392\u7248\u7B26\u53F7\uFF0C\u6717\u8BFB\u66F4\u987A\u66F4\u5FEB\uFF1B\u9ED8\u8BA4\u5F00\uFF0C\u6539\u52A8\u5373\u65F6\u751F\u6548\uFF09",
@@ -2556,7 +2574,7 @@ var zh = {
   descWakeWord: "\u5524\u9192\u8BCD\uFF08\u9ED8\u8BA4\u5173\uFF1B\u5982\u300C\u4F60\u597D\u5C0FD\u300D\uFF09\uFF1A\u8BF4\u51FA\u8BCD\u5934\u624D\u8FDB\u5165\u8BC6\u522B\uFF0C\u907F\u514D\u8BEF\u89E6\u3002\u53EF\u4E0E\u547D\u4EE4\u8FDE\u8BF4\uFF08\u300C\u4F60\u597D\u5C0FD\uFF0C\u5E2E\u6211\u67E5\u5929\u6C14\u300D\u2014\u2014\u8BCD\u5934\u4F1A\u81EA\u52A8\u5265\u6389\u3001\u4E0D\u8FDB\u6D88\u606F\uFF09\uFF1B\u6BCF\u53E5\u65AD\u53E5\u6216\u6253\u65AD\u540E\u9700\u91CD\u8BF4\uFF1B\u4EC5\u6301\u7EED\u8046\u542C/\u8BF4\u5B8C\u5C31\u5173\u6A21\u5F0F\u751F\u6548\uFF08\u6309\u4F4F\u8BF4\u8BDD hold \u6A21\u5F0F\u4E0B\u4E0D\u751F\u6548\uFF1Bmanual \u624B\u52A8\u6253\u65AD\u6216 detect \u56DE\u843D manual \u65F6\uFF0C\u7A7A\u95F2\u671F\u5524\u9192\u8BCD\u7167\u5E38\u751F\u6548\uFF0C\u6717\u8BFB\u671F\u6309\u4F4F\u9EA6\u514B\u98CE/Ctrl \u6253\u65AD\uFF09\u3002\u5339\u914D\u5E26\u5BB9\u9519\uFF08\u540C\u97F3\u5B57 / \u524D\u5BFC\u8BED\u6C14\u8BCD\uFF09\uFF0C\u5EFA\u8BAE 3-4 \u5B57\uFF1B\u975E\u4E13\u7528 KWS \u5F15\u64CE\uFF0C\u5608\u6742\u73AF\u5883\u53EF\u80FD\u5EF6\u8FDF\u6216\u8BEF\u6FC0\u6D3B",
   wakePlaceholder: "\u5982\uFF1A\u4F60\u597D\u5C0FD",
   settingsCardDesc: "\u672C\u5730\u8BC6\u522B + \u9010\u53E5\u6717\u8BFB\uFF0C\u5F00\u53E3\u5373\u53EF\u6253\u65AD\u3002\u8BBE\u7F6E\u5206\u56DB\u6BB5\uFF1A\u8BED\u97F3\u8F93\u5165\u3001\u6717\u8BFB\u3001\u663E\u793A\u4E0E\u4EA4\u4E92\u3001\u9AD8\u7EA7\uFF1B\u6539\u5B8C\u5373\u65F6\u751F\u6548\u3002",
-  settingsEffectiveNote: "\u751F\u6548\u65F6\u673A\u5206\u56DB\u6863\uFF1A\u2460 \u5373\u65F6\u2014\u2014\u6717\u8BFB\u5F15\u64CE / \u97F3\u8272 / \u8BED\u901F / Kokoro \u6A21\u578B\u7CBE\u5EA6\uFF08\u5DF2\u7F13\u5B58\u5219\u5373\u65F6\uFF0C\u5426\u5219\u4E0B\u6B21\u4E0B\u8F7D\uFF09/ \u53E3\u8BED\u5316\u63D0\u793A\u8BCD\uFF08\u5BF9\u540E\u7EED\u56DE\u590D\u751F\u6548\uFF09/ \u6717\u8BFB\u56DE\u590D / \u72B6\u6001\u6761 / \u5B57\u5E55\u6D6E\u5C42 / \u6A21\u578B\u955C\u50CF\uFF08\u4E0B\u6B21\u4E0B\u8F7D\u5C1D\u8BD5\u5373\u751F\u6548\uFF09\uFF1B\u2461 \u4E0B\u6B21\u8BC6\u522B\u65F6\u2014\u2014\u5B9A\u7A3F\u91CD\u8BD1\uFF08SenseVoice\uFF09/ \u9006\u6587\u672C\u5F52\u4E00\u5316\uFF1B\u2462 \u4E0B\u4E00\u6BB5\u8BDD\u2014\u2014\u9759\u97F3\u5224\u5B9A\u65F6\u957F\uFF08\u65AD\u53E5\u7AEF\u70B9\uFF1B\u53D1\u9001\u7B49\u5F85\u56FA\u5B9A 1.2 \u79D2\u4E0D\u53D7\u5F71\u54CD\uFF09\uFF1B\u2463 \u4E0B\u6B21\u8FDB\u5165\u8BED\u97F3\u6A21\u5F0F\u2014\u2014\u6253\u65AD\u7075\u654F\u5EA6 / \u6253\u65AD\u65B9\u5F0F / \u56DE\u58F0\u95E8\u63A7 / \u5FEB\u6377\u952E / \u81EA\u52A8\u53D1\u9001 / \u81EA\u52A8\u6062\u590D / \u4EA4\u4E92\u6A21\u5F0F / \u5524\u9192\u8BCD / \u5DE5\u5177\u63D0\u793A\u97F3 / \u5B57\u5E55\u5B57\u53F7 / \u5B57\u5E55\u5BBD\u5EA6 / \u77ED\u5E94\u7B54\u8BA9\u4F4D / \u8BA9\u4F4D\u7A97\u53E3 / \u6253\u65AD\u8BED\u97F3\u62A2\u6551 / LLM \u7EA0\u9519 / \u7A7A\u95F2\u65F6\u957F\u3002\u4E0B\u6B21\u8FDB\u5165\u8BED\u97F3\u6A21\u5F0F\u624D\u751F\u6548\u7684\u9879\u4F1A\u5217\u5728\u5361\u7247\u9876\u90E8\uFF08\u542B\u5F53\u524D\u751F\u6548\u503C\uFF09\u3002",
+  settingsEffectiveNote: "\u751F\u6548\u65F6\u673A\u5206\u56DB\u6863\uFF1A\u2460 \u5373\u65F6\u2014\u2014\u6717\u8BFB\u5F15\u64CE / \u97F3\u8272 / \u8BED\u901F / Kokoro \u6A21\u578B\u7CBE\u5EA6\uFF08\u5DF2\u7F13\u5B58\u5219\u5373\u65F6\uFF0C\u5426\u5219\u4E0B\u6B21\u4E0B\u8F7D\uFF09/ \u53E3\u8BED\u5316\u63D0\u793A\u8BCD\uFF08\u5BF9\u540E\u7EED\u56DE\u590D\u751F\u6548\uFF09/ \u6717\u8BFB\u56DE\u590D / \u72B6\u6001\u6761 / \u5B57\u5E55\u6D6E\u5C42 / \u6A21\u578B\u955C\u50CF\uFF08\u4E0B\u6B21\u4E0B\u8F7D\u5C1D\u8BD5\u5373\u751F\u6548\uFF09\uFF1B\u2461 \u4E0B\u6B21\u8BC6\u522B\u65F6\u2014\u2014\u5B9A\u7A3F\u91CD\u8BD1\uFF08SenseVoice\uFF09/ \u9006\u6587\u672C\u5F52\u4E00\u5316\uFF1B\u2462 \u4E0B\u4E00\u6BB5\u8BDD\u2014\u2014\u9759\u97F3\u5224\u5B9A\u65F6\u957F\uFF08\u65AD\u53E5\u7AEF\u70B9\uFF09\uFF1B\u2463 \u4E0B\u6B21\u8FDB\u5165\u8BED\u97F3\u6A21\u5F0F\u2014\u2014\u6253\u65AD\u7075\u654F\u5EA6 / \u6253\u65AD\u65B9\u5F0F / \u56DE\u58F0\u95E8\u63A7 / \u5FEB\u6377\u952E / \u81EA\u52A8\u53D1\u9001 / \u81EA\u52A8\u53D1\u9001\u7B49\u5F85 / \u81EA\u52A8\u6062\u590D / \u4EA4\u4E92\u6A21\u5F0F / \u5524\u9192\u8BCD / \u5DE5\u5177\u63D0\u793A\u97F3 / \u5B57\u5E55\u5B57\u53F7 / \u5B57\u5E55\u5BBD\u5EA6 / \u77ED\u5E94\u7B54\u8BA9\u4F4D / \u8BA9\u4F4D\u7A97\u53E3 / \u6253\u65AD\u8BED\u97F3\u62A2\u6551 / LLM \u7EA0\u9519 / \u7A7A\u95F2\u65F6\u957F\u3002\u4E0B\u6B21\u8FDB\u5165\u8BED\u97F3\u6A21\u5F0F\u624D\u751F\u6548\u7684\u9879\u4F1A\u5217\u5728\u5361\u7247\u9876\u90E8\uFF08\u542B\u5F53\u524D\u751F\u6548\u503C\uFF09\u3002",
   effectivePending: "\u6709 {count} \u9879\u4FEE\u6539\u5C06\u5728\u4E0B\u6B21\u8FDB\u5165\u8BED\u97F3\u6A21\u5F0F\u65F6\u751F\u6548\uFF1A{items}",
   valueOn: "\u5F00",
   valueOff: "\u5173",
@@ -2603,9 +2621,9 @@ var zh = {
   ttsDownloadHint: "\u4E0B\u8F7D\u8BE5\u5F15\u64CE\u7684\u672C\u5730\u6A21\u578B\uFF1B\u4E0B\u8F7D\u5B8C\u6210\u540E\u7ACB\u5373\u5C31\u7EEA\uFF0C\u53EF\u8BD5\u542C/\u6717\u8BFB",
   ttsDeleteHint: "\u5220\u9664\u672C\u5730\u6A21\u578B\uFF08\u91CA\u653E\u7A7A\u95F4\uFF1B\u4E0B\u6B21\u4F7F\u7528\u4F1A\u81EA\u52A8\u91CD\u65B0\u4E0B\u8F7D\uFF09",
   dataFlowHint: "\u6570\u636E\u6D41\u5411\uFF1AASR \u8BC6\u522B\uFF08zipformer2+SenseVoice\uFF09\u59CB\u7EC8\u672C\u5730\uFF1BTTS \u6717\u8BFB\u53D6\u51B3\u4E8E\u5F15\u64CE\uFF08edge=\u5FAE\u8F6F\u4E91\u7AEF\uFF0Copenai/mimo=\u7B2C\u4E09\u65B9\u4E91\u7AEF\uFF0Cvits/kokoro=\u672C\u5730\uFF09",
-  kokoroModelInt8: "int8\uFF08\u9ED8\u8BA4\uFF09",
-  kokoroModelFp32: "fp32\uFF08\u97F3\u8D28\u66F4\u597D\uFF09",
-  descKokoroModel: "Kokoro \u6A21\u578B\u7CBE\u5EA6\uFF1Aint8 \u4F53\u79EF\u5C0F/\u52A0\u8F7D\u5FEB\uFF08\u7EAF CPU \u670D\u52A1\u5668\u6216\u4F4E\u5E26\u5BBD\u63A8\u8350\uFF0C\u9ED8\u8BA4\uFF09\uFF1Bfp32 \u97F3\u8D28\u66F4\u597D\u4F46\u7EA6 311MB\u3001\u66F4\u6162\uFF08\u6709\u72EC\u7ACB\u663E\u5361\u6216\u5927\u5185\u5B58\u673A\u5668\u63A8\u8350\uFF09\u3002\u4E24\u6863\u5171\u7528\u540C\u4E00\u5957 103 \u97F3\u8272\uFF0C\u5207\u6362\u5373\u65F6\u751F\u6548\u3002",
+  kokoroModelInt8: "int8\uFF08\u4F53\u79EF\u8F83\u5C0F\uFF09",
+  kokoroModelFp32: "fp32\uFF08\u9ED8\u8BA4\uFF09",
+  descKokoroModel: "Kokoro \u6A21\u578B\u7CBE\u5EA6\uFF1Aint8 \u4F53\u79EF\u5C0F/\u52A0\u8F7D\u5FEB\uFF08\u7EAF CPU \u670D\u52A1\u5668\u6216\u4F4E\u5E26\u5BBD\u63A8\u8350\uFF09\uFF1BFP32 \u4E3A\u9ED8\u8BA4\uFF0C\u97F3\u8D28\u66F4\u597D\u4F46\u7EA6 311MB\u3001\u66F4\u6162\uFF08\u6709\u72EC\u7ACB\u663E\u5361\u6216\u5927\u5185\u5B58\u673A\u5668\u63A8\u8350\uFF09\u3002\u4E24\u6863\u5171\u7528\u540C\u4E00\u5957 103 \u97F3\u8272\uFF0C\u5207\u6362\u5373\u65F6\u751F\u6548\u3002",
   // 设置分组标题
   secRead: "\u6717\u8BFB\u4E0E\u97F3\u8272",
   secInterrupt: "\u6253\u65AD\u4E0E\u9759\u97F3",
@@ -2647,6 +2665,7 @@ var zh = {
   wakeWordLabel: "\u5524\u9192\u8BCD",
   toolBeepLabel: "\u5DE5\u5177\u63D0\u793A\u97F3",
   autoSendLabel: "\u81EA\u52A8\u53D1\u9001",
+  autoSendDelayMsLabel: "\u81EA\u52A8\u53D1\u9001\u7B49\u5F85\uFF08\u6BEB\u79D2\uFF09",
   autoResumeLabel: "\u81EA\u52A8\u6062\u590D",
   senseVoiceLabel: "\u5B9A\u7A3F\u91CD\u8BD1",
   spokenFormatLabel: "\u53E3\u8BED\u5316\u63D0\u793A\u8BCD",
@@ -2709,6 +2728,7 @@ var en = {
   correctFixing: "Correcting\u2026",
   correctAbandoned: "Original text kept in draft",
   backchannelDropped: "Backchannel ignored, not sent",
+  unconfirmedSpeechNotice: "Transcript ignored because speech could not be confirmed",
   buttonLoading: "Loading\u2026",
   buttonListening: "Listening",
   holdToTalk: "Hold to talk",
@@ -2926,10 +2946,11 @@ var en = {
   unitMs: "ms",
   unitMin: "min",
   unitDb: "dB",
-  descSilence: "Silence pause before a sentence is committed (default 1500 ms; at least 250 ms of speech required, guards against noise triggers)",
+  descSilence: "Silence pause before a sentence is committed (default 500 ms; at least 250 ms of speech required, guards against noise triggers)",
   descIdle: "Auto-exit voice mode after idle minutes (default 5; a 30-second countdown warning appears before exit)",
   descModelHost: "ASR model download source (official source / mirror, or any custom URL)",
   descAutoSend: "Auto-send once quiet (consecutive segments join into one message; off = draft only; holding Ctrl while speaking sends immediately; in hold mode, releasing sends)",
+  descAutoSendDelay: "Extra time in milliseconds after the transcript is finalized before auto-send. Set to 0 to skip this wait. Applies the next time voice mode is entered.",
   // 批 7N 重做 5/5：clarify that toggling takes effect on next session entry (not the current one).
   descAutoResume: "Auto-resume voice mode when switching back to the last voice session (default off; takes effect on next session entry \u2014 auto-enters voice mode and restores the last session; when disabled, you must press Ctrl+Shift+V to re-enter)",
   descSpokenFormat: "Inject spoken-format prompt into voice replies (colloquial, short sentences, no Markdown; default on, live)",
@@ -2994,7 +3015,7 @@ var en = {
   descWakeWord: 'Wake word (default off; e.g. "Hey D"): recognition starts only after you say it, to avoid accidental triggers. You may say it together with your command ("Hey D, check the weather" \u2014 the wake word is stripped and never sent); it must be repeated after each utterance split or barge-in; inactive in hold-to-talk mode (in manual barge-in or when detect falls back to manual, the wake word still works when idle while playback requires holding mic/Ctrl to interrupt). Fault-tolerant matching (homophones / leading fillers); 3-4 characters recommended; not a dedicated KWS engine \u2014 noisy environments may delay or falsely trigger',
   wakePlaceholder: "e.g. Hey D",
   settingsCardDesc: "Local recognition plus sentence-by-sentence read-aloud; speak to interrupt. Four sections: voice input, read aloud, display & interaction, advanced. Changes apply instantly.",
-  settingsEffectiveNote: "When settings apply, in four tiers: \u2460 immediately \u2014 engine / voice / rate / Kokoro model precision (immediate when cached, else next download) / spoken format (applies to later replies) / read replies / status bar / caption overlay / model mirror (next download attempt); \u2461 next recognition \u2014 finalization re-transcription (SenseVoice) / ITN; \u2462 next utterance \u2014 silence threshold (endpoint; the send wait stays a fixed 1.2s); \u2463 next time you enter voice mode \u2014 interrupt sensitivity / barge-in mode / echo gate / shortcut / auto-send / auto-resume / interaction mode / wake word / tool beep / caption font / caption width / backchannel yielding / yield window / barge-in salvage / LLM correction / idle timeout. Items that take effect next time you enter voice mode are listed at the top of this card with their current effective values.",
+  settingsEffectiveNote: "When settings apply, in four tiers: \u2460 immediately \u2014 engine / voice / rate / Kokoro model precision (immediate when cached, else next download) / spoken format (applies to later replies) / read replies / status bar / caption overlay / model mirror (next download attempt); \u2461 next recognition \u2014 finalization re-transcription (SenseVoice) / ITN; \u2462 next utterance \u2014 silence threshold (endpoint); \u2463 next time you enter voice mode \u2014 interrupt sensitivity / barge-in mode / echo gate / shortcut / auto-send / auto-send delay / auto-resume / interaction mode / wake word / tool beep / caption font / caption width / backchannel yielding / yield window / barge-in salvage / LLM correction / idle timeout. Items that take effect next time you enter voice mode are listed at the top of this card with their current effective values.",
   effectivePending: "{count} change(s) will apply next time you enter voice mode: {items}",
   valueOn: "On",
   valueOff: "Off",
@@ -3036,9 +3057,9 @@ var en = {
   ttsDownloadHint: "Download this engine's local model; becomes ready immediately after",
   dataFlowHint: "Data flow: ASR recognition (zipformer2+SenseVoice) is always local; TTS playback depends on engine (edge=Microsoft cloud, openai/mimo=third-party cloud, vits/kokoro=local)",
   ttsDeleteHint: "Delete local models (frees space; auto re-downloads on next use)",
-  kokoroModelInt8: "int8 (default)",
-  kokoroModelFp32: "fp32 (better quality)",
-  descKokoroModel: "Kokoro model precision: int8 is smaller/faster (CPU server or low bandwidth; default); fp32 sounds better but ~311MB and slower (GPU or large memory). Both share the same 103 voices; switches live.",
+  kokoroModelInt8: "int8 (smaller)",
+  kokoroModelFp32: "fp32 (default)",
+  descKokoroModel: "Kokoro model precision: int8 is smaller/faster (CPU server or low bandwidth); fp32 is the default and sounds better but ~311MB and slower (GPU or large memory). Both share the same 103 voices; switches live.",
   secRead: "Reading & voice",
   secInterrupt: "Interrupt & silence",
   secInteraction: "Interaction",
@@ -3077,6 +3098,7 @@ var en = {
   wakeWordLabel: "Wake word",
   toolBeepLabel: "Tool-call beep",
   autoSendLabel: "Auto-send",
+  autoSendDelayMsLabel: "Auto-send delay (ms)",
   autoResumeLabel: "Auto-resume",
   senseVoiceLabel: "Re-transcribe on finalize",
   spokenFormatLabel: "Spoken-style prompt",
@@ -3532,6 +3554,13 @@ function getRuntimeBoot() {
 // src/speech-playback.ts
 var MAX_PLAYBACK_SENTENCES = 512;
 
+// src/voice-defaults.ts
+var DEFAULT_SILENCE_MS = 500;
+var AUTO_SEND_DELAY = { defaultMs: 20, minMs: 0, maxMs: 5e3 };
+var DEFAULT_TTS_ENGINE = "edge";
+var DEFAULT_EDGE_VOICE = "zh-CN-XiaoxiaoNeural";
+var DEFAULT_KOKORO_MODEL = "fp32";
+
 // src/settings-form.tsx
 var React = __toESM(require("react"), 1);
 var import_react2 = require("react");
@@ -3609,6 +3638,7 @@ var NEXT_ENTRY_FIELD_SPECS = [
   { key: "bargeInMode", label: "bargeInModeLabel" },
   { key: "echoGateDb", label: "echoGateDbLabel" },
   { key: "autoSend", label: "autoSendLabel" },
+  { key: "autoSendDelayMs", label: "autoSendDelayMsLabel" },
   { key: "autoResume", label: "autoResumeLabel" },
   { key: "mode", label: "modeLabel" },
   { key: "wakeWord", label: "wakeWordLabel" },
@@ -4741,7 +4771,7 @@ var ENGINE_DEFAULT_VOICE = {
   // 避免「config 直连」与「面板切引擎」落到不同默认音色。
   vits: "suyingxue",
   kokoro: "zf_xiaobei",
-  edge: "zh-CN-XiaoxiaoNeural",
+  edge: DEFAULT_EDGE_VOICE,
   // 空 = 用配置里的 openaiTts.voice（服务端音色名各家不同，没有通用默认）。
   openai: "",
   mimo: "mimo_default"
@@ -6247,6 +6277,7 @@ var NEXT_ENTRY_FMT = {
   bargeInMode: (v) => t(v === "auto" ? "bargeInAuto" : v === "manual" ? "bargeInManual" : "bargeInDetect"),
   echoGateDb: (v) => `${v} ${t("unitDb")}`,
   autoSend: (v) => v ? t("valueOn") : t("valueOff"),
+  autoSendDelayMs: (v) => `${v} ${t("unitMs")}`,
   autoResume: (v) => v ? t("valueOn") : t("valueOff"),
   mode: (v) => t(v === "hold" ? "modeHold" : v === "once" ? "modeOnce" : "modeToggle"),
   wakeWord: (v) => v ? t("valueQuoted").replace("{value}", String(v)) : t("valueOff"),
@@ -6668,7 +6699,7 @@ function VoiceSettingsCard({
   (0, import_react2.useEffect)(() => {
     refreshSecretKeys();
   }, [value.ttsEngine]);
-  const engine = asTtsEngineKind2(value.ttsEngine);
+  const engine = asTtsEngineKind2(value.ttsEngine ?? DEFAULT_TTS_ENGINE);
   const [edgeRaw, setEdgeRaw] = (0, import_react2.useState)(null);
   (0, import_react2.useEffect)(() => {
     if (engine !== "edge") return;
@@ -6766,6 +6797,17 @@ function VoiceSettingsCard({
           ] }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Row, { name: "wakeWord", desc: t("descWakeWord"), children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TextField, { score: scope, field: "wakeWord", value: value.wakeWord ?? "", placeholder: t("wakePlaceholder") }) }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Row, { name: "autoSend", desc: t("descAutoSend"), children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CheckRow, { field: "autoSend", checked: value.autoSend !== false, score: scope }) }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Row, { name: "autoSendDelayMs", desc: t("descAutoSendDelay"), children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            NumberField,
+            {
+              score: scope,
+              field: "autoSendDelayMs",
+              value: value.autoSendDelayMs ?? AUTO_SEND_DELAY.defaultMs,
+              min: AUTO_SEND_DELAY.minMs,
+              max: AUTO_SEND_DELAY.maxMs,
+              step: 100
+            }
+          ) }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(GroupTitle, { children: t("secInterrupt") }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Row, { name: "interruptLevel", desc: t("descInterrupt"), children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
             SegGroup,
@@ -6796,7 +6838,7 @@ function VoiceSettingsCard({
             ),
             /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { style: { fontSize: 11.5, lineHeight: "17px", color: t2.term }, children: value.bargeInMode === "auto" ? t("bargeInInlineAuto") : value.bargeInMode === "manual" ? IS_MAC_UI ? t("bargeInInlineManualMac") : t("bargeInInlineManual") : t("bargeInInlineDetect") })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Row, { name: "silenceMs", desc: t("descSilence"), children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(NumberField, { score: scope, field: "silenceMs", value: value.silenceMs ?? 1500, min: 500, max: 3e4, step: 100 }) }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Row, { name: "silenceMs", desc: t("descSilence"), children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(NumberField, { score: scope, field: "silenceMs", value: value.silenceMs ?? DEFAULT_SILENCE_MS, min: 500, max: 3e4, step: 100 }) }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(GroupTitle, { children: t("secShortcut") }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Row, { name: "shortcut", desc: t("descShortcut"), children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ShortcutField, { score: scope, field: "shortcut", value: value.shortcut ?? "" }) }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Row, { name: "composerShortcut", desc: t("descComposerShortcut"), children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ShortcutField, { score: scope, field: "composerShortcut", value: value.composerShortcut ?? "Alt+Enter" }) }),
@@ -6871,7 +6913,7 @@ function VoiceSettingsCard({
             {
               score: scope,
               field: "kokoroModel",
-              value: value.kokoroModel,
+              value: value.kokoroModel ?? DEFAULT_KOKORO_MODEL,
               options: [
                 { v: "int8", label: t("kokoroModelInt8") },
                 { v: "fp32", label: t("kokoroModelFp32") }
@@ -7238,6 +7280,11 @@ var import_jsx_runtime2 = require("react/jsx-runtime");
 var isSpeechTrueCount = 0;
 var interruptFirstAt = 0;
 var isSpeechFalseRun = 0;
+function resetInterruptConfirmation() {
+  isSpeechTrueCount = 0;
+  interruptFirstAt = 0;
+  isSpeechFalseRun = 0;
+}
 var lastReenterAt = 0;
 var MAX_STASHED_DRAFTS = 16;
 var stashedSessionDrafts = /* @__PURE__ */ new Map();
@@ -7303,7 +7350,7 @@ function telemetryDeltas(tel) {
   }
   return out;
 }
-var BUILD_TAG = "594b673";
+var BUILD_TAG = "4ee1291";
 var TELEMETRY_FLAG = "dsh-voice-mode.telemetry";
 var telemetryEnabled = (() => {
   try {
@@ -7342,7 +7389,6 @@ function playToolBeep() {
 var exitModeExternal = null;
 var SAMPLE_RATE_16K = 16e3;
 var ECHO_DELAY_MS = 0;
-var AUTO_SEND_EXTRA_MS = 1200;
 var ECHO_TAIL_MS = 400;
 var TOGGLE_TIMEOUT_MS = 8e3;
 var HOLD_CLEAR_FRAMES = 2;
@@ -7859,10 +7905,11 @@ function createVoiceBus(basePath = BASE_PATH2, ctx) {
   };
   const DEFAULT_BOOT = {
     basePath: BASE_PATH2,
-    silenceMs: 1500,
+    silenceMs: DEFAULT_SILENCE_MS,
     interruptLevel: 0,
     idleTimeoutMinutes: 5,
     autoSend: true,
+    autoSendDelayMs: AUTO_SEND_DELAY.defaultMs,
     autoResume: false,
     mode: "toggle",
     readAloud: "tool",
@@ -7923,6 +7970,7 @@ function createVoiceBus(basePath = BASE_PATH2, ctx) {
   const audioListeners = /* @__PURE__ */ new Set();
   let source = null;
   let playingEndAt = 0;
+  let playbackEpoch = 0;
   let backchannelHoldUntil = 0;
   let holdSpeechFrames = 0;
   const telemetryStages = {};
@@ -8055,6 +8103,10 @@ function createVoiceBus(basePath = BASE_PATH2, ctx) {
     setFrozen: (frozen) => aec.setFrozen(frozen)
   };
   const setUi = (patch) => {
+    if (patch.playing !== void 0 && patch.playing !== ui.playing) {
+      playbackEpoch++;
+      resetInterruptConfirmation();
+    }
     const curSid = activeSessionId ?? focusedSessionId;
     if (curSid && captionSessionId && curSid !== captionSessionId) {
       ui.captionHistory = [];
@@ -8548,6 +8600,7 @@ function createVoiceBus(basePath = BASE_PATH2, ctx) {
     playingTailUntil() {
       return playingEndAt + ECHO_TAIL_MS + refDelaySamples / SAMPLE_RATE_16K * 1e3;
     },
+    playbackEpoch: () => playbackEpoch,
     isPreemptedByOther(sessionId) {
       if (voiceActive !== null && voiceActive !== sessionId) return true;
       if (voiceOwnerTab !== null && voiceOwnerTab !== TAB_ID) return true;
@@ -9013,10 +9066,11 @@ function MicButton({
   const toggleHistRef = (0, import_react3.useRef)([]);
   const bootNow = () => bus.ui.boot ?? {
     basePath: "/voice-mode",
-    silenceMs: 1500,
+    silenceMs: DEFAULT_SILENCE_MS,
     interruptLevel: 0,
     idleTimeoutMinutes: 5,
     autoSend: true,
+    autoSendDelayMs: AUTO_SEND_DELAY.defaultMs,
     autoResume: false,
     mode: "toggle",
     readAloud: "tool",
@@ -9069,6 +9123,7 @@ function MicButton({
         interruptLevel: c.interruptLevel ?? cur.interruptLevel,
         idleTimeoutMinutes: c.idleTimeoutMinutes ?? cur.idleTimeoutMinutes,
         autoSend: c.autoSend ?? cur.autoSend,
+        autoSendDelayMs: c.autoSendDelayMs ?? AUTO_SEND_DELAY.defaultMs,
         autoResume: c.autoResume === true,
         mode: c.mode === "hold" || c.mode === "once" ? c.mode : "toggle",
         ...displaySettings(c),
@@ -9341,7 +9396,7 @@ function MicButton({
         return;
       }
       submitDraftNow();
-    }, AUTO_SEND_EXTRA_MS);
+    }, bootNow().autoSendDelayMs);
   };
   const clearOnce = () => {
     const o = onceRef.current;
@@ -9548,6 +9603,7 @@ function MicButton({
       }
       let bargeInMode = cfg.bargeInMode;
       let echoRejectStreak = 0;
+      let echoRejectEpoch = bus.playbackEpoch();
       debugLog("enter", {
         build: BUILD_TAG,
         mode: cfg.mode,
@@ -9604,6 +9660,7 @@ function MicButton({
           isPlaying: () => bus.ui.playing || Date.now() < bus.playingTailUntil(),
           // I-18：裸播放态（不含尾窗），预录环/抢救种子以它划句边界。
           isPlayingRaw: () => bus.ui.playing,
+          playbackEpoch: bus.playbackEpoch,
           // 打断根治阶段二：服务端 Silero VAD 帧级检测下行 → 驱动打断（替代 RMS 能量快
           // 路径）。连续 confirmFrames 次 true（墙钟节拍 100ms/拍，三档确认约 0.3/0.2/0.1s）
           // 判真实人声前沿；仅 AI 朗读中（bus.ui.playing）触发 hardBreak，
@@ -9612,10 +9669,13 @@ function MicButton({
             if (bus.ui.micMuted) return;
             fixtureRecorder.noteIsSpeech(speech);
             if (bargeInMode === "manual") return;
-            if (!bus.ui.playing) {
-              isSpeechTrueCount = 0;
-              interruptFirstAt = 0;
+            const playbackEpoch = bus.playbackEpoch();
+            if (echoRejectEpoch !== playbackEpoch) {
+              echoRejectEpoch = playbackEpoch;
               echoRejectStreak = 0;
+            }
+            if (!bus.ui.playing) {
+              resetInterruptConfirmation();
               bus.setUi({ isSpeech: speech, echoDelayMs: bus.echoDelayMs(), echoLevels: engineRef.current?.echoLevels() });
               return;
             }
@@ -9768,9 +9828,14 @@ function MicButton({
         const next = cur.length < WAVE_BARS ? [...cur, l] : [...cur.slice(1), l];
         bus.setUi({ levels: next });
       });
-      engine.onPartial((text) => {
+      const voiceAutoSends = () => {
+        const { mode, autoSend } = bootNow();
+        return mode !== "hold" && autoSend !== false;
+      };
+      engine.onPartial((text, meta) => {
         if (engineRef.current !== engine || onceRef.current || bus.ui.micMuted) return;
         bus.setUi({ partial: text });
+        if (meta?.speechConfirmed === false && voiceAutoSends() && !engine.holding) return;
         if (!text) return;
         if (submitInFlightRef.current) {
           if (draftRef.current === "") submitInFlightRef.current = false;
@@ -9791,6 +9856,11 @@ function MicButton({
       });
       engine.onSegment((text, meta) => {
         if (onceRef.current || bus.ui.micMuted) return;
+        if (meta?.speechConfirmed === false && voiceAutoSends() && !meta.force) {
+          if (!lastPartialRef.current) bus.setUi({ partial: "" });
+          bus.setNotice(t("unconfirmedSpeechNotice"));
+          return;
+        }
         resetIdle();
         submitInFlightRef.current = false;
         bus.setUi({ partial: "" });
@@ -9826,7 +9896,10 @@ function MicButton({
         lastPartialRef.current = "";
         if (!shouldSkipDraftWriteback(quoteRef.current, attachRef.current)) {
           try {
-            if (typeof actions?.setDraft === "function") actions.setDraft(nextDraft);
+            if (typeof actions?.setDraft === "function") {
+              actions.setDraft(nextDraft);
+              draftRef.current = nextDraft;
+            }
           } catch {
             try {
               actions?.setDraft?.(trimmed);

@@ -1939,9 +1939,9 @@ function createAsrRuntime(options) {
     if (!vadPath || recognizerDisposed) return null;
     const existingAfter = detectVads.get(sessionId);
     if (existingAfter) return existingAfter;
-    const vad = newVad(vadPath, 0.35);
-    detectVads.set(sessionId, vad);
-    return vad;
+    const detector = { vad: newVad(vadPath, 0.35) };
+    detectVads.set(sessionId, detector);
+    return detector;
   };
   let senseModelReady = false;
   let senseLoading = null;
@@ -2063,9 +2063,9 @@ function createAsrRuntime(options) {
       const finMap = finalized.get(sessionId);
       const myGen = resetGen.get(sessionId) ?? 0;
       const cached2 = finMap?.get(epoch);
-      if (cached2 !== void 0) return { text: cached2 };
+      if (cached2 !== void 0) return cached2;
       const existingInflight = finalizing.get(sessionId)?.get(epoch);
-      if (final && existingInflight) return { text: await existingInflight };
+      if (final && existingInflight) return existingInflight;
       let sessSegs = segments.get(sessionId);
       if (!sessSegs) {
         sessSegs = /* @__PURE__ */ new Map();
@@ -2074,7 +2074,7 @@ function createAsrRuntime(options) {
       let seg = sessSegs.get(epoch);
       if (!seg) {
         if (samples.length === 0 && final) return { text: "" };
-        seg = { stream: rec.createStream(), fed: 0, vad: null, pendingEndpoint: null, lastText: "", allSamples: [], lastActivity: Date.now(), freed: false };
+        seg = { stream: rec.createStream(), fed: 0, vad: null, speechConfirmed: false, pendingEndpoint: null, lastText: "", allSamples: [], lastActivity: Date.now(), freed: false };
         sessSegs.set(epoch, seg);
       }
       seg.lastActivity = Date.now();
@@ -2098,11 +2098,11 @@ function createAsrRuntime(options) {
         if (seg.freed || recognizerDisposed) return { text: "" };
         text = rec.getResult(seg.stream).text;
         seg.lastText = text;
-        if (!final) {
+        if (!final || seg.vad || vadModelReady) {
           const vad = await ensureSessionVad(seg);
           if (seg.freed || recognizerDisposed) return { text: "" };
           if (vad) {
-            if (seg.pendingEndpoint) {
+            if (!final && seg.pendingEndpoint) {
               const now = Date.now();
               const rms = rmsOf(inc);
               if (rms > VAD_CONTINUE_RMS) {
@@ -2113,8 +2113,11 @@ function createAsrRuntime(options) {
               }
             }
             vad.acceptWaveform(inc);
-            isSpeech = vad.isDetected();
-            if (!vad.isEmpty()) {
+            const detected = vad.isDetected();
+            const completed = !vad.isEmpty();
+            seg.speechConfirmed ||= detected || completed;
+            if (!final) isSpeech = detected;
+            if (!final && completed) {
               let spokenMs = 0;
               while (!vad.isEmpty()) {
                 const sp = vad.front();
@@ -2131,11 +2134,11 @@ function createAsrRuntime(options) {
           }
         }
       }
-      if (!final) return { text, endpoint, isSpeech };
+      if (!final) return { text, endpoint, isSpeech, speechConfirmed: seg.speechConfirmed };
       if (seg.freed || recognizerDisposed) return { text: "" };
       const inflightMap = finalizing.get(sessionId);
       const inflightP = inflightMap?.get(epoch);
-      if (inflightP) return { text: await inflightP };
+      if (inflightP) return inflightP;
       sessSegs.delete(epoch);
       if (sessSegs.size === 0) segments.delete(sessionId);
       const evictWedgedSenseWorker = () => {
@@ -2180,13 +2183,14 @@ function createAsrRuntime(options) {
         const sense = await senseP;
         return (sense && sense.trim() ? sense : settled) || "";
       })().then((finalText) => {
-        if ((resetGen.get(sessionId) ?? 0) !== myGen) return finalText;
+        const transcript = { text: finalText, speechConfirmed: seg.speechConfirmed };
+        if ((resetGen.get(sessionId) ?? 0) !== myGen) return transcript;
         let fm = finalized.get(sessionId);
         if (!fm) {
           fm = /* @__PURE__ */ new Map();
           finalized.set(sessionId, fm);
         }
-        fm.set(epoch, finalText);
+        fm.set(epoch, transcript);
         if (fm.size > 32) {
           const busy = finalizing.get(sessionId);
           for (const [k] of fm) {
@@ -2198,20 +2202,20 @@ function createAsrRuntime(options) {
         const ff = finalizing.get(sessionId);
         ff?.delete(epoch);
         if (ff && ff.size === 0) finalizing.delete(sessionId);
-        return finalText;
+        return transcript;
       }).catch((e) => {
-        if ((resetGen.get(sessionId) ?? 0) !== myGen) return "";
+        if ((resetGen.get(sessionId) ?? 0) !== myGen) return { text: "" };
         const ff = finalizing.get(sessionId);
         ff?.delete(epoch);
         if (ff && ff.size === 0) finalizing.delete(sessionId);
         console.warn("[dsh-voice-mode] finalize failed: " + redactSecrets(e));
-        return "";
+        return { text: "" };
       });
       if (!inflightMap) {
         finalizing.set(sessionId, /* @__PURE__ */ new Map());
       }
       finalizing.get(sessionId).set(epoch, finalizeP);
-      return { text: await finalizeP };
+      return finalizeP;
     });
   };
   const sweep = () => {
@@ -2235,7 +2239,7 @@ function createAsrRuntime(options) {
     for (const [sid, at] of detectVadLastUse) {
       if (now - at > SEGMENT_IDLE_MS) {
         try {
-          detectVads.get(sid)?.free?.();
+          detectVads.get(sid)?.vad.free?.();
         } catch {
         }
         detectVads.delete(sid);
@@ -2251,9 +2255,15 @@ function createAsrRuntime(options) {
   };
   return {
     feed,
-    detect: async (sessionId, samples) => {
-      const vad = await ensureDetectVad(sessionId);
-      if (!vad) return { isSpeech: false };
+    detect: async (sessionId, samples, playbackEpoch) => {
+      const detector = await ensureDetectVad(sessionId);
+      if (!detector || detectVads.get(sessionId) !== detector) return { isSpeech: false };
+      const { vad } = detector;
+      if (playbackEpoch !== void 0 && playbackEpoch !== detector.playbackEpoch) {
+        if (detector.playbackEpoch !== void 0 && playbackEpoch < detector.playbackEpoch) return { isSpeech: false };
+        vad.reset();
+        detector.playbackEpoch = playbackEpoch;
+      }
       detectVadLastUse.set(sessionId, Date.now());
       if (samples.length > 0) vad.acceptWaveform(samples);
       const speech = vad.isDetected();
@@ -2274,7 +2284,7 @@ function createAsrRuntime(options) {
       const dv = detectVads.get(sessionId);
       if (dv) {
         try {
-          dv.free?.();
+          dv.vad.free?.();
         } catch {
         }
         detectVads.delete(sessionId);
@@ -2306,7 +2316,7 @@ function createAsrRuntime(options) {
       recognizer = null;
       for (const [, dv] of detectVads) {
         try {
-          dv.free?.();
+          dv.vad.free?.();
         } catch {
         }
       }
@@ -2488,7 +2498,13 @@ function handleAsrRequest(asr, activeSessionId, req, res) {
       return;
     }
     if (url.searchParams.get("vadOnly") === "1") {
-      void asr.detect(sessionId, samples).then((out) => {
+      const playbackParam = url.searchParams.get("playbackEpoch");
+      const playbackEpoch = playbackParam === null ? void 0 : Number(playbackParam);
+      if (playbackEpoch !== void 0 && (!Number.isSafeInteger(playbackEpoch) || playbackEpoch < 0)) {
+        respondJson(res, 400, { code: "bad_request", error: "invalid playback epoch" });
+        return;
+      }
+      void asr.detect(sessionId, samples, playbackEpoch).then((out) => {
         respondJson(res, 200, { isSpeech: out.isSpeech });
       }).catch((e) => {
         console.warn(`[dsh-voice-mode] asr detect failed: ${redactSecrets(e)}`);
@@ -2504,6 +2520,7 @@ function handleAsrRequest(asr, activeSessionId, req, res) {
       const body = { text: out.text };
       if (out.endpoint) body.endpoint = true;
       if (out.isSpeech !== void 0) body.isSpeech = out.isSpeech;
+      if (out.speechConfirmed !== void 0) body.speechConfirmed = out.speechConfirmed;
       respondJson(res, 200, body);
     }).catch((e) => {
       console.warn(`[dsh-voice-mode] asr decode failed: ${redactSecrets(e)}`);
@@ -3664,6 +3681,7 @@ var en = {
   correctFixing: "Correcting\u2026",
   correctAbandoned: "Original text kept in draft",
   backchannelDropped: "Backchannel ignored, not sent",
+  unconfirmedSpeechNotice: "Transcript ignored because speech could not be confirmed",
   buttonLoading: "Loading\u2026",
   buttonListening: "Listening",
   holdToTalk: "Hold to talk",
@@ -3881,10 +3899,11 @@ var en = {
   unitMs: "ms",
   unitMin: "min",
   unitDb: "dB",
-  descSilence: "Silence pause before a sentence is committed (default 1500 ms; at least 250 ms of speech required, guards against noise triggers)",
+  descSilence: "Silence pause before a sentence is committed (default 500 ms; at least 250 ms of speech required, guards against noise triggers)",
   descIdle: "Auto-exit voice mode after idle minutes (default 5; a 30-second countdown warning appears before exit)",
   descModelHost: "ASR model download source (official source / mirror, or any custom URL)",
   descAutoSend: "Auto-send once quiet (consecutive segments join into one message; off = draft only; holding Ctrl while speaking sends immediately; in hold mode, releasing sends)",
+  descAutoSendDelay: "Extra time in milliseconds after the transcript is finalized before auto-send. Set to 0 to skip this wait. Applies the next time voice mode is entered.",
   // 批 7N 重做 5/5：clarify that toggling takes effect on next session entry (not the current one).
   descAutoResume: "Auto-resume voice mode when switching back to the last voice session (default off; takes effect on next session entry \u2014 auto-enters voice mode and restores the last session; when disabled, you must press Ctrl+Shift+V to re-enter)",
   descSpokenFormat: "Inject spoken-format prompt into voice replies (colloquial, short sentences, no Markdown; default on, live)",
@@ -3949,7 +3968,7 @@ var en = {
   descWakeWord: 'Wake word (default off; e.g. "Hey D"): recognition starts only after you say it, to avoid accidental triggers. You may say it together with your command ("Hey D, check the weather" \u2014 the wake word is stripped and never sent); it must be repeated after each utterance split or barge-in; inactive in hold-to-talk mode (in manual barge-in or when detect falls back to manual, the wake word still works when idle while playback requires holding mic/Ctrl to interrupt). Fault-tolerant matching (homophones / leading fillers); 3-4 characters recommended; not a dedicated KWS engine \u2014 noisy environments may delay or falsely trigger',
   wakePlaceholder: "e.g. Hey D",
   settingsCardDesc: "Local recognition plus sentence-by-sentence read-aloud; speak to interrupt. Four sections: voice input, read aloud, display & interaction, advanced. Changes apply instantly.",
-  settingsEffectiveNote: "When settings apply, in four tiers: \u2460 immediately \u2014 engine / voice / rate / Kokoro model precision (immediate when cached, else next download) / spoken format (applies to later replies) / read replies / status bar / caption overlay / model mirror (next download attempt); \u2461 next recognition \u2014 finalization re-transcription (SenseVoice) / ITN; \u2462 next utterance \u2014 silence threshold (endpoint; the send wait stays a fixed 1.2s); \u2463 next time you enter voice mode \u2014 interrupt sensitivity / barge-in mode / echo gate / shortcut / auto-send / auto-resume / interaction mode / wake word / tool beep / caption font / caption width / backchannel yielding / yield window / barge-in salvage / LLM correction / idle timeout. Items that take effect next time you enter voice mode are listed at the top of this card with their current effective values.",
+  settingsEffectiveNote: "When settings apply, in four tiers: \u2460 immediately \u2014 engine / voice / rate / Kokoro model precision (immediate when cached, else next download) / spoken format (applies to later replies) / read replies / status bar / caption overlay / model mirror (next download attempt); \u2461 next recognition \u2014 finalization re-transcription (SenseVoice) / ITN; \u2462 next utterance \u2014 silence threshold (endpoint); \u2463 next time you enter voice mode \u2014 interrupt sensitivity / barge-in mode / echo gate / shortcut / auto-send / auto-send delay / auto-resume / interaction mode / wake word / tool beep / caption font / caption width / backchannel yielding / yield window / barge-in salvage / LLM correction / idle timeout. Items that take effect next time you enter voice mode are listed at the top of this card with their current effective values.",
   effectivePending: "{count} change(s) will apply next time you enter voice mode: {items}",
   valueOn: "On",
   valueOff: "Off",
@@ -3991,9 +4010,9 @@ var en = {
   ttsDownloadHint: "Download this engine's local model; becomes ready immediately after",
   dataFlowHint: "Data flow: ASR recognition (zipformer2+SenseVoice) is always local; TTS playback depends on engine (edge=Microsoft cloud, openai/mimo=third-party cloud, vits/kokoro=local)",
   ttsDeleteHint: "Delete local models (frees space; auto re-downloads on next use)",
-  kokoroModelInt8: "int8 (default)",
-  kokoroModelFp32: "fp32 (better quality)",
-  descKokoroModel: "Kokoro model precision: int8 is smaller/faster (CPU server or low bandwidth; default); fp32 sounds better but ~311MB and slower (GPU or large memory). Both share the same 103 voices; switches live.",
+  kokoroModelInt8: "int8 (smaller)",
+  kokoroModelFp32: "fp32 (default)",
+  descKokoroModel: "Kokoro model precision: int8 is smaller/faster (CPU server or low bandwidth); fp32 is the default and sounds better but ~311MB and slower (GPU or large memory). Both share the same 103 voices; switches live.",
   secRead: "Reading & voice",
   secInterrupt: "Interrupt & silence",
   secInteraction: "Interaction",
@@ -4032,6 +4051,7 @@ var en = {
   wakeWordLabel: "Wake word",
   toolBeepLabel: "Tool-call beep",
   autoSendLabel: "Auto-send",
+  autoSendDelayMsLabel: "Auto-send delay (ms)",
   autoResumeLabel: "Auto-resume",
   senseVoiceLabel: "Re-transcribe on finalize",
   spokenFormatLabel: "Spoken-style prompt",
@@ -5018,6 +5038,13 @@ function readLegacyVoiceSettings(dir, keys) {
   return {};
 }
 
+// src/voice-defaults.ts
+var DEFAULT_SILENCE_MS = 500;
+var AUTO_SEND_DELAY = { defaultMs: 20, minMs: 0, maxMs: 5e3 };
+var DEFAULT_TTS_ENGINE = "edge";
+var DEFAULT_EDGE_VOICE = "zh-CN-XiaoxiaoNeural";
+var DEFAULT_KOKORO_MODEL = "fp32";
+
 // src/index.ts
 var name = "voice-mode";
 var NS_VOICE_MODE = "voice-mode";
@@ -5051,15 +5078,16 @@ var VOICE_SPOKEN_SECTION_ORDER = 10300;
 var inject = ["webServer", "settings", "sessions", "tools", "systemPrompt"];
 var defaultModelCacheDir = () => process.platform === "win32" ? join6(process.env.LOCALAPPDATA ?? join6(homedir3(), "AppData", "Local"), "dsh-voice-mode", "models") : join6(homedir3(), ".cache", "dsh-voice-mode", "models");
 var VOICE_SETTINGS_DEFAULTS = {
-  ttsEngine: "vits",
-  kokoroModel: "int8",
-  voice: "suyingxue",
+  ttsEngine: DEFAULT_TTS_ENGINE,
+  kokoroModel: DEFAULT_KOKORO_MODEL,
+  voice: DEFAULT_EDGE_VOICE,
   rate: 1.1,
   interruptLevel: 0,
-  silenceMs: 1500,
+  silenceMs: DEFAULT_SILENCE_MS,
   idleTimeoutMinutes: 5,
   modelHost: "",
   autoSend: true,
+  autoSendDelayMs: AUTO_SEND_DELAY.defaultMs,
   autoResume: false,
   mode: "toggle",
   readAloud: "tool",
@@ -5109,6 +5137,7 @@ var DESC = {
   idleTimeoutMinutes: en.descIdle,
   modelHost: en.descModelHost,
   autoSend: en.descAutoSend,
+  autoSendDelayMs: en.descAutoSendDelay,
   autoResume: en.descAutoResume,
   mode: en.descMode,
   readAloud: en.descReadAloud,
@@ -5157,6 +5186,7 @@ function createVoiceSettingsSchema(defs) {
     idleTimeoutMinutes: z2.number().min(1).max(120).default(d.idleTimeoutMinutes).description(DESC.idleTimeoutMinutes),
     modelHost: z2.string().default(d.modelHost).description(DESC.modelHost),
     autoSend: z2.boolean().default(d.autoSend).description(DESC.autoSend),
+    autoSendDelayMs: z2.number().min(AUTO_SEND_DELAY.minMs).max(AUTO_SEND_DELAY.maxMs).default(d.autoSendDelayMs).description(DESC.autoSendDelayMs),
     // 批 7N 重做 5/5：与 strings.ts descAutoResume 同步——明确「下次进入语音会话即生效」。
     autoResume: z2.boolean().default(d.autoResume).description(DESC.autoResume),
     mode: z2.union([z2.const("toggle"), z2.const("hold"), z2.const("once")]).default(d.mode).description(DESC.mode),
@@ -5243,7 +5273,7 @@ var Config = z2.object({
   ttsEngine: z2.union(TTS_ENGINE_KINDS2.map((k) => z2.const(k))).default(VOICE_SETTINGS_DEFAULTS.ttsEngine),
   openaiTts: OpenAiTtsConfig,
   mimoTts: MimoTtsConfig,
-  kokoroModel: z2.union([z2.const("int8"), z2.const("fp32")]).default("int8"),
+  kokoroModel: z2.union([z2.const("int8"), z2.const("fp32")]).default(VOICE_SETTINGS_DEFAULTS.kokoroModel),
   allowLan: z2.boolean().default(false),
   asrReplacements: z2.array(AsrReplacementSchema).default([]),
   allowCustomModelHost: z2.boolean().default(false),
@@ -5254,7 +5284,7 @@ var Config = z2.object({
   // 两层同界：Config 是 baseline、settings schema 是覆盖层，任一层失守都让非法值直达运行时。
   rate: z2.number().min(0.5).max(2).default(1.1),
   interruptLevel: z2.union([z2.const(0), z2.const(1), z2.const(2)]).default(0),
-  silenceMs: z2.number().min(500).max(3e4).default(1500),
+  silenceMs: z2.number().min(500).max(3e4).default(VOICE_SETTINGS_DEFAULTS.silenceMs),
   idleTimeoutMinutes: z2.number().min(1).max(120).default(5),
   // 设置面板字段（与 VoiceSettingsValue 一一对应；0.1.7+ 由插件自身 Config 派生读取）。
   // 注意：刻意不标 .volatile() —— schemastery 3.18.4 的 volatile 会破坏 schema 函数
@@ -5263,6 +5293,7 @@ var Config = z2.object({
   // 0.1.7 功能读取走 config 直接读，不依赖 volatile（仅官方 UI 自动投影受影响，
   // 本插件自带 settings-form 设置面板 + /voice-mode/config，不受影响）。
   autoSend: z2.boolean().default(true),
+  autoSendDelayMs: z2.number().min(AUTO_SEND_DELAY.minMs).max(AUTO_SEND_DELAY.maxMs).default(AUTO_SEND_DELAY.defaultMs),
   autoResume: z2.boolean().default(false),
   mode: z2.union([z2.const("toggle"), z2.const("hold"), z2.const("once")]).default("toggle"),
   readAloud: z2.union([z2.const("tool"), z2.const("voice"), z2.const("always"), z2.const("off")]).default(VOICE_SETTINGS_DEFAULTS.readAloud),
@@ -5301,6 +5332,7 @@ function voiceSettingsFromConfig(config) {
     idleTimeoutMinutes,
     modelHost,
     autoSend,
+    autoSendDelayMs,
     autoResume,
     mode,
     readAloud,
@@ -5333,6 +5365,7 @@ function voiceSettingsFromConfig(config) {
     idleTimeoutMinutes,
     modelHost,
     autoSend,
+    autoSendDelayMs,
     autoResume,
     mode,
     readAloud,
@@ -5957,6 +5990,7 @@ function apply(ctx, config) {
           idleTimeoutMinutes: vset.idleTimeoutMinutes,
           modelHost: vset.modelHost,
           autoSend: vset.autoSend,
+          autoSendDelayMs: vset.autoSendDelayMs,
           autoResume: vset.autoResume,
           mode: vset.mode,
           readAloud: currentReadAloud(),
