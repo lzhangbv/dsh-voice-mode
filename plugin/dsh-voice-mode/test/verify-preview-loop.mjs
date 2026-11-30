@@ -24,7 +24,7 @@ const fakeCtx = {
     register() {
       return {
         get: () => ({
-          ttsEngine: 'vits',
+          ttsEngine: 'kokoro',
           voice: 'suyingxue',
           rate: 1.0,
           interruptLevel: 0,
@@ -51,7 +51,7 @@ plugin.apply(fakeCtx, {
   enabled: true,
   cacheDir: CACHE,
   modelHost: 'https://hf-mirror.com',
-  ttsEngine: 'vits',
+  ttsEngine: 'kokoro',
   allowLan: false,
   allowCustomModelHost: false,
   voice: 'suyingxue',

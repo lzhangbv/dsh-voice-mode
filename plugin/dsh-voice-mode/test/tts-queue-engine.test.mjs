@@ -621,10 +621,10 @@ await build({
   ],
   logLevel: 'silent',
 })
-const { createSherpaVitsEngine, createSherpaKokoroEngine } = await import(pathToFileURL(r14Bundle).href)
+const { createSherpaKokoroEngine } = await import(pathToFileURL(r14Bundle).href)
 
 await t('R14：冷引擎模型校验窗内 close → 放行后不得 fork（无 post-close 孤儿子进程）', async () => {
-  const eng = createSherpaVitsEngine({ kind: 'vits', cacheDir: r14Tmp, modelHost: () => '', allowCustomHost: false, broadcast: () => {} })
+  const eng = createSherpaKokoroEngine({ cacheDir: r14Tmp, modelHost: () => '', allowCustomHost: false, broadcast: () => {} })
   let rejected = ''
   const p = eng.synthesize('第一句').then(
     () => {},

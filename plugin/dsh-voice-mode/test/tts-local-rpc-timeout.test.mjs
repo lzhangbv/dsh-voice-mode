@@ -75,8 +75,8 @@ const reset = () => { globalThis.__rpc = { children: [], hang: new Set(), initCa
 reset()
 const realSetTimeout = globalThis.setTimeout
 globalThis.setTimeout = (fn, ms, ...a) => realSetTimeout(fn, ms >= 100000 ? 30 : ms, ...a)
-const { createSherpaLocalEngine } = await import(pathToFileURL(out).href)
-const mk = () => createSherpaLocalEngine({ kind: 'vits', cacheDir: join(tmp, 'c'), modelHost: () => '', allowCustomHost: false, broadcast: () => {} })
+const { createSherpaKokoroEngine } = await import(pathToFileURL(out).href)
+const mk = () => createSherpaKokoroEngine({ cacheDir: join(tmp, 'c'), modelHost: () => '', allowCustomHost: false, broadcast: () => {} })
 
 let passed = 0
 const t = async (name, fn) => { reset(); await fn(); passed++; console.log(`  ✓ ${name}`) }
@@ -126,7 +126,7 @@ await t('I-10 冷启动窗 interrupt 不清 starting：并发 ensureReady 不双
   release()
   await Promise.all([p1, p2])
   assert.equal(globalThis.__rpc.initCalls, 1, 'init 只应一次（旧实现 interrupt 清 ready → 起第二个 IIFE）')
-  assert.equal(globalThis.__rpc.ensureCalls, 7, "模型校验只走一轮（vits 7 个文件）")
+  assert.equal(globalThis.__rpc.ensureCalls, 9, "模型校验只走一轮（Kokoro FP32 的 9 个文件）")
   await e.close()
 })
 

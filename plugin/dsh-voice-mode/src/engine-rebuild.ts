@@ -11,14 +11,12 @@
 
 export interface EngineSettingsShape {
   ttsEngine: string
-  kokoroModel: string
   openaiPreset: string
   openaiBaseUrl: string
   openaiModel: string
   openaiApiKey: string
   /** 面板按预设存的 key 表（Q2）；比较时按排序键稳定序列化，键序不同不算变更。 */
   openaiApiKeys: Record<string, string>
-  mimoApiKey: string
 }
 
 /** 稳定序列化 key 表：键排序后 JSON 编码键值元组，防键序抖动或含 `=`/`&` 字符碰撞。非字符串值一律忽略。 */
@@ -29,7 +27,7 @@ function stableApiKeys(m: unknown): string {
   return JSON.stringify(keys.map((k) => [k, rec[k]]))
 }
 
-export type EngineRebuildReason = 'engine-switch' | 'mimo-key' | 'kokoro-model' | 'openai-config' | null
+export type EngineRebuildReason = 'engine-switch' | 'openai-config' | null
 
 /**
  * 是否需要重建 TTS 引擎，以及原因。
@@ -37,17 +35,13 @@ export type EngineRebuildReason = 'engine-switch' | 'mimo-key' | 'kokoro-model' 
  * @param prev 上一份**归一化**设置
  * @param next 新一份**归一化**设置
  * @param engineKind 当前生效引擎（prev.ttsEngine 的正常化结果）
- * @param activeKokoroModel 当前生效的 Kokoro 精度
  */
 export function engineRebuildReason(
   prev: EngineSettingsShape,
   next: EngineSettingsShape,
   engineKind: string,
-  activeKokoroModel: string,
 ): EngineRebuildReason {
   if (next.ttsEngine !== engineKind) return 'engine-switch'
-  if (engineKind === 'mimo' && next.mimoApiKey !== prev.mimoApiKey) return 'mimo-key'
-  if (engineKind === 'kokoro' && next.kokoroModel !== activeKokoroModel) return 'kokoro-model'
   if (
     engineKind === 'openai' &&
     (next.openaiPreset !== prev.openaiPreset ||

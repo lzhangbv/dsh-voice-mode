@@ -51,7 +51,7 @@ const stub = (name, body) => {
 stub('asr-host.mjs', 'export function createAsrRuntime() { return {} }\nexport async function handleAsrRequest() { return {} }\n')
 stub('segmenter.mjs', 'export class SentenceSegmenter {}\n')
 stub('tts-queue.mjs', 'export class EdgeTtsEngine {}\nexport class TtsQueue {}\nexport function listEdgeVoices() { return [] }\n')
-stub('tts-local.mjs', 'export function createSherpaVitsEngine() { return {} }\nexport function createSherpaKokoroEngine() { return {} }\nexport const TTS_MODEL_REPO = ""\nexport function kokoroModelDir() { return "" }\n')
+stub('tts-local.mjs', 'export function createSherpaKokoroEngine() { return {} }\nexport const KOKORO_MODEL_DIR_FP32 = "kokoro-fp32"\n')
 stub('models.mjs', 'export const HOST_PRIMARY = "https://huggingface.co"\nexport function validateModelHost(h, _a) { return h || HOST_PRIMARY }\n')
 stub('security.mjs', 'export function isLoopbackRequest() { return false }\nexport function sameOriginRequest() { return false }\nexport class RateLimiter {}\n')
 stub('settings-store.mjs', 'export function pickKnownKeys() { return {} }\nexport function readLegacyVoiceSettings() { return {} }\nexport function readOverrides() { return { values: {} } }\nexport function settingsFilePath() { return "" }\nexport function unknownKeys() { return [] }\nexport function writeOverrides() {}\n')
@@ -158,6 +158,14 @@ t('缺省值正常填充（未提供字段回落 schema default，不因残留�
   const result = schema({ ...legacyPayload })
   // echoGateDb 未提供 → 回落 VOICE_SETTINGS_DEFAULTS 默认值 6（该字段不随批 7O 变更，稳定锚点）。
   assert.equal(result.echoGateDb, 6, `echoGateDb 缺省填充=${result.echoGateDb}（期望默认 6）`)
+})
+
+t('默认 Edge 小晓与 Qwen3-ASR 1.7B，二次识别关闭；退役的 MOSS 不可再写入', () => {
+  const { ttsEngine, voice, asrModel, retranscribe } = schema({})
+  assert.deepEqual({ ttsEngine, voice, asrModel, retranscribe }, {
+    ttsEngine: 'edge', voice: 'zh-CN-XiaoxiaoNeural', asrModel: 'qwen3-asr-1.7b', retranscribe: false,
+  })
+  assert.throws(() => schema({ ttsEngine: 'moss' }))
 })
 
 rmSync(tmp, { recursive: true, force: true })

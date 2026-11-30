@@ -5,7 +5,7 @@
  *  - 全局单活指针 activeVoiceSession：同一时刻仅一个会话处于语音模式；
  *    仅该会话的 llm/stream 被 tap（text-delta 过滤 -> 分句 -> TTS -> SSE），
  *    普通会话 next() 直达（模式隔离，验收点 7）。
- *  - HTTP 面：/voice-mode/toggle（进入/退出）、/asr（PCM -> 流式 zipformer2
+ *  - HTTP 面：/voice-mode/toggle（进入/退出）、/asr（PCM -> 流式 Qwen3-ASR
  *    文本）、/cancel（TTS epoch++ + 可选会话回合取消）、/stream（SSE 音频帧 +
  *    模式状态广播）、/config（client 引导参数）。
  *  - 模型：懒下载 + .part 断点续传至 cacheDir（默认 ~/.cache/dsh-voice-mode/models/）。
@@ -46,7 +46,7 @@ import { SentenceSegmenter } from './segmenter.ts'
 import { describeInterruptedSpeech, readPlaybackPosition, type QueuedSpeech } from './speech-playback.ts'
 import { EdgeTtsEngine, TtsQueue, listEdgeVoices, type TtsEngine } from './tts-queue.ts'
 import { redactSecrets } from './redact.ts'
-import { createSherpaVitsEngine, createSherpaKokoroEngine, TTS_MODEL_REPO, kokoroModelDir, type KokoroModel } from './tts-local.ts'
+import { createSherpaKokoroEngine, KOKORO_MODEL_DIR_FP32 } from './tts-local.ts'
 import { HOST_PRIMARY, validateModelHost } from './models.ts'
 import { isLoopbackRequest, sameOriginRequest, RateLimiter } from './security.ts'
 import type { HostErrorCode } from './errors.ts'
@@ -56,11 +56,10 @@ import { OPENAI_PRESETS, OpenAiTtsEngine, presetRequiresKey } from './tts-openai
 import { resolveOnlineTts } from './online-tts.ts'
 import { engineRebuildReason } from './engine-rebuild.ts'
 import { applyClearSecrets, buildSettingsGetView, mergePresetApiKeys } from './settings-view.ts'
-import { asTtsEngineKind, isLocalEngine, TTS_ENGINE_KINDS, type TtsEngineKind } from './engine-kind.ts'
-import { MimoTtsEngine } from './tts-mimo.ts'
+import { asTtsEngineKind, isLegacyTtsEngine, isLocalEngine, migrateTtsSettings, LEGACY_TTS_ENGINE_KINDS, TTS_ENGINE_KINDS, type LegacyTtsEngineKind, type LocalTtsModel, type TtsEngineKind } from './engine-kind.ts'
 import { endVoicePrompt, normalizePromptLang, previewSample, spokenPrompt, type PromptLang } from './prompts.ts'
 import { pickKnownKeys, readLegacyVoiceSettings, readOverrides, settingsFilePath, unknownKeys, writeOverrides } from './settings-store.ts'
-import { AUTO_SEND_DELAY, DEFAULT_SILENCE_MS, DEFAULT_TTS_ENGINE, DEFAULT_EDGE_VOICE, DEFAULT_KOKORO_MODEL } from './voice-defaults.ts'
+import { AUTO_SEND_DELAY, DEFAULT_SILENCE_MS, DEFAULT_TTS_ENGINE, DEFAULT_EDGE_VOICE, ASR_MODELS, DEFAULT_ASR_MODEL, DEFAULT_RETRANSCRIBE, isAsrModel, migrateAsrSettings, type AsrModel } from './voice-defaults.ts'
 
 export const name = 'voice-mode'
 
@@ -214,10 +213,10 @@ const defaultModelCacheDir = (): string =>
  * （每次组装提示词时读取，对当前会话的后续回复生效）；其余下次进入生效。
  */
 export interface VoiceSettingsValue {
-  /** 朗读引擎：edge 微软云端（默认）/ vits 本地中文 / kokoro 本地中英；设置面板即时切换。 */
+  /** 朗读引擎（设置面板即时切换）。 */
   ttsEngine: TtsEngineKind
-  /** Kokoro 模型精度（默认 fp32；仅 kokoro 引擎生效，切换即时重建引擎）。 */
-  kokoroModel: KokoroModel
+
+
   voice: string
   rate: number
   interruptLevel: 0 | 1 | 2
@@ -255,14 +254,13 @@ export interface VoiceSettingsValue {
    * 关掉即对后续回复失效；非语音会话不受影响）。
    */
   spokenFormat: boolean
-  /** P4：SenseVoice 定稿重译（带标点 + ITN；默认开，关=只用流式 zipformer，省 228MB 模型）。 */
-  senseVoice: boolean
+  asrModel: AsrModel
+  /** 句末由当前 ASR 复识，默认关闭。 */
+  retranscribe: boolean
   /** 唤醒词（空 = 关；如「你好小D」）：待机态说出后激活，避免误触。 */
   wakeWord: string
   /** 工具调用提示音（默认关）：开启后 AI 调用工具时"滴"一声。 */
   toolBeep: boolean
-  /** 批 2：SenseVoice 逆文本归一化（数字/日期规范化，默认 true）。 */
-  senseITN: boolean
   /** 批 3：字幕字号档位 0=小/1=标准/2=大/3=特大（默认 0 = 12px，I10 现状字节等价）。 */
   captionFontSize: 0 | 1 | 2 | 3
   /** 批 3：字幕宽度档位 0=50vw/1=70vw/2=90vw（默认 1 = 70vw）。 */
@@ -290,7 +288,7 @@ export interface VoiceSettingsValue {
   openaiApiKey: string
   /** 按预设存的在线 TTS key 表（Q2 Key 跟预设走；键为预设 id，空条目 = 该预设未在面板配 key）。仅主机侧持久化。 */
   openaiApiKeys: Record<string, string>
-  /** MiMo 的 key（空 = 用配置文件 mimoTts.apiKey）。同样只存主机侧、不回传。 */
+  /** 旧版 MiMo 的密钥，保留以兼容旧设置。 */
   mimoApiKey: string
   /** 批 G 任务 3：让位窗口时长（ms，500-3000，默认 1500）。
    *  onBackchannel 命中后 TTS 丢帧持续时间；hold 期内用户真要说则原 hardBreak 接管。 */
@@ -300,7 +298,7 @@ export interface VoiceSettingsValue {
 /** 平台常量默认（最底层；config base 与用户设置逐层覆盖）。 */
 const VOICE_SETTINGS_DEFAULTS: VoiceSettingsValue = {
   ttsEngine: DEFAULT_TTS_ENGINE,
-  kokoroModel: DEFAULT_KOKORO_MODEL,
+
   voice: DEFAULT_EDGE_VOICE,
   rate: 1.1,
   interruptLevel: 0,
@@ -321,10 +319,10 @@ const VOICE_SETTINGS_DEFAULTS: VoiceSettingsValue = {
   shortcut: 'Ctrl+Shift+V',
   composerShortcut: 'Alt+Enter',
   spokenFormat: true,
-  senseVoice: true,
+  asrModel: DEFAULT_ASR_MODEL,
+  retranscribe: DEFAULT_RETRANSCRIBE,
   wakeWord: '',
   toolBeep: false,
-  senseITN: true,
   // 批 3：captionFontSize 默认 0（12px），与现状 client.tsx 外层 fontSize:12 视觉零变化；
   //   captionMaxWidth 默认 1（70vw）：视口 <686px 时窄于现状 480px；≈686px 时接近；>686px 时宽于 480px（取舍见 schema description）。
   captionFontSize: 0,
@@ -355,7 +353,7 @@ const VOICE_SETTINGS_DEFAULTS: VoiceSettingsValue = {
  */
 const DESC = {
   ttsEngine: en.descTtsEngine,
-  kokoroModel: en.descKokoroModel,
+
   voice: en.descVoice,
   rate: en.descRate,
   interruptLevel: en.descInterrupt,
@@ -374,10 +372,10 @@ const DESC = {
   echoGateDb: en.descEchoGate,
   shortcut: en.descShortcut,
   spokenFormat: en.descSpokenFormat,
-  senseVoice: en.descSenseVoice,
+  asrModel: en.descAsrModel,
+  retranscribe: en.descRetranscribe,
   wakeWord: en.descWakeWord,
   toolBeep: en.descToolBeep,
-  senseITN: en.descSenseITN,
   captionFontSize: en.descCaptionFontSize,
   captionMaxWidth: en.descCaptionMaxWidth,
   backchannelYield: en.descBackchannelYield,
@@ -388,10 +386,11 @@ const DESC = {
   openaiModel: en.descOpenaiModel,
   openaiApiKey: en.descOpenaiApiKey,
   openaiApiKeys: en.descOpenaiApiKeys,
-  mimoApiKey: en.descMimoApiKey,
   asrReplacements: en.descAsrReplacements,
   yieldMs: en.descYieldMs,
 } as const
+
+const asrModelChoices = () => ASR_MODELS.map((model) => z.const(model)) as [z<AsrModel>, ...Array<z<AsrModel>>]
 
 /** 以平台常量默认构造设置 schema。 */
 export function createVoiceSettingsSchema(defs?: Partial<VoiceSettingsValue>): z<VoiceSettingsValue> {
@@ -403,12 +402,6 @@ export function createVoiceSettingsSchema(defs?: Partial<VoiceSettingsValue>): z
       .default(d.ttsEngine)
       .description(
         DESC.ttsEngine,
-      ),
-    kokoroModel: z
-      .union([z.const('int8'), z.const('fp32')])
-      .default(d.kokoroModel)
-      .description(
-        DESC.kokoroModel,
       ),
     voice: z
       .string()
@@ -461,19 +454,13 @@ export function createVoiceSettingsSchema(defs?: Partial<VoiceSettingsValue>): z
       .boolean()
       .default(d.spokenFormat)
       .description(DESC.spokenFormat),
-    senseVoice: z
-      .boolean()
-      .default(d.senseVoice)
-      .description(DESC.senseVoice),
+    asrModel: z.union(asrModelChoices()).default(d.asrModel).description(DESC.asrModel),
+    retranscribe: z.boolean().default(d.retranscribe).description(DESC.retranscribe),
     wakeWord: z.string().default(d.wakeWord).description(DESC.wakeWord),
     toolBeep: z
       .boolean()
       .default(d.toolBeep)
       .description(DESC.toolBeep),
-    senseITN: z
-      .boolean()
-      .default(d.senseITN)
-      .description(DESC.senseITN),
     captionFontSize: z
       .union([z.const(0), z.const(1), z.const(2), z.const(3)])
       .default(d.captionFontSize)
@@ -520,7 +507,7 @@ export function createVoiceSettingsSchema(defs?: Partial<VoiceSettingsValue>): z
     openaiApiKey: z.string().role('secret').default(d.openaiApiKey).description(DESC.openaiApiKey),
     // Q2 Key 跟预设走：面板按预设存的 key 表（值须为字符串；非字符串由 zod 拒收回 400）。
     openaiApiKeys: z.dict(z.string()).default(d.openaiApiKeys ?? {}).description(DESC.openaiApiKeys),
-    mimoApiKey: z.string().role('secret').default(d.mimoApiKey).description(DESC.mimoApiKey),
+    mimoApiKey: z.string().role('secret').default(d.mimoApiKey).description('Legacy MiMo credential retained on the host for compatibility.'),
     // P1-3：用户纠错词表（默认空；非法条目由 zod 整表拒绝，POST 回 400；上限 200 条与设置卡片一致，防超大覆盖层）。
     asrReplacements: z
       .array(AsrReplacementSchema)
@@ -551,20 +538,18 @@ export interface Config {
   cacheDir: string
   /** 模型上游 host；huggingface.co / hf-mirror.com 均可达（§4 已验证）。 */
   modelHost: string
-  /** 朗读引擎：edge（微软云端，默认）/ vits（本地中文）/ kokoro（本地中英，回复文本不出本机）。 */
-  ttsEngine: TtsEngineKind
-  /** Kokoro 模型精度（int8 默认 / fp32 音质更好）。 */
-  kokoroModel: KokoroModel
+  /** 朗读引擎配置，兼容旧版配置中的 VITS 和 MiMo 名称。 */
+  ttsEngine: TtsEngineKind | LegacyTtsEngineKind
   /** ttsEngine=openai 时的远程服务（host-only；key 不下发到客户端）。 */
   openaiTts: OpenAiTtsConfig
-  /** ttsEngine=mimo 时的远程服务（host-only；**独立 key**，不与 openaiTts 共用）。 */
-  mimoTts: MimoTtsConfig
+
+
   /** 允许局域网访问 /voice-mode/*（默认仅回环；开启后建议前置认证门）。 */
   allowLan: boolean
   asrReplacements: AsrReplacement[] // 转写后替换表（人名/英文词听错时改写，中间结果与定稿都生效）
   /** 允许白名单之外的模型下载源（默认关；仅 https）。 */
   allowCustomModelHost: boolean
-  /** 朗读音色（按 ttsEngine 取值：vits 说话人名 / kokoro sid / edge ShortName）。 */
+  /** 当前朗读引擎使用的音色。 */
   voice: string
   /** 朗读语速倍率（Q15 设置可改）。 */
   rate: number
@@ -599,14 +584,14 @@ export interface Config {
   composerShortcut: string
   /** 语音会话注入口语化提示词（默认开；仅活跃语音会话生效）。 */
   spokenFormat: boolean
-  /** P4：SenseVoice 定稿重译（带标点 + ITN；默认开）。 */
-  senseVoice: boolean
+  asrModel: AsrModel | 'zipformer'
+  retranscribe?: boolean
+  /** 旧 profile 的二次识别偏好，仅用于迁移。 */
+  senseVoice?: boolean
   /** 唤醒词（空 = 关；如「你好小D」）。 */
   wakeWord: string
   /** 工具调用提示音（默认关）。 */
   toolBeep: boolean
-  /** 批 2：SenseVoice 逆文本归一化（默认 true）。 */
-  senseITN: boolean
   /** 批 3：字幕字号档位 0=12px/1=14px/2=18px/3=24px（默认 0）。 */
   captionFontSize: 0 | 1 | 2 | 3
   /** 批 3：字幕宽度档位 0=50vw/1=70vw/2=90vw（默认 1）。 */
@@ -637,7 +622,7 @@ export interface OpenAiTtsConfig {
   responseFormat: 'mp3' | 'wav'
   timeoutMs: number
   /** 远程不可达/超时/报错时改用的本地引擎；none = 不回退（失败照常重试后跳过该句）。 */
-  fallback: 'none' | 'vits' | 'kokoro'
+  fallback: 'none' | LocalTtsModel | 'vits' | 'moss'
   /** 回退引擎的音色（空 = 该引擎默认音色）。 */
   fallbackVoice: string
 }
@@ -651,36 +636,7 @@ export const OpenAiTtsConfig: z<OpenAiTtsConfig> = z.object({
   instructions: z.string().default('').description('Optional style instructions for models that accept them.'),
   responseFormat: z.union([z.const('mp3'), z.const('wav')]).default('mp3'),
   timeoutMs: z.number().min(1000).max(60000).default(8000).description('Per-sentence timeout; slower counts as unavailable.'),
-  fallback: z.union([z.const('none'), z.const('vits'), z.const('kokoro')]).default('none').description('Local engine used while the server is unreachable or slow.'),
-  fallbackVoice: z.string().default('').description('Voice for the fallback engine (empty = its default).'),
-})
-
-/**
- * 小米 MiMo TTS 专属配置（A1 审计 Blocker：**绝不复用 openaiTts.apiKey**）。
- * MiMo 用 `api-key` 头而非 Bearer，且端点属不同厂商——共用一份 key 等于一键切引擎就把
- * 一家厂商的密钥交给另一家。用户需显式填写自己的 MiMo key。
- */
-export interface MimoTtsConfig {
-  apiKey: string
-  baseUrl: string
-  model: string
-  voice: string
-  instructions: string
-  responseFormat: 'wav' | 'mp3'
-  timeoutMs: number
-  fallback: 'none' | 'vits' | 'kokoro'
-  fallbackVoice: string
-}
-
-export const MimoTtsConfig: z<MimoTtsConfig> = z.object({
-  apiKey: z.string().role('secret').default('').description('MiMo API key (sent as the api-key header; never reuse another vendor key here).'),
-  baseUrl: z.string().default('https://api.xiaomimimo.com/v1').description('MiMo API base URL; defaults to the official endpoint.'),
-  model: z.string().default('mimo-v2.5-tts').description('Model id: mimo-v2.5-tts / mimo-v2.5-tts-voicedesign / mimo-v2.5-tts-voiceclone.'),
-  voice: z.string().default('mimo_default').description('Preset voice id (the voice setting overrides it).'),
-  instructions: z.string().default('').description('Natural-language style instruction (emotion, dialect, pace).'),
-  responseFormat: z.union([z.const('wav'), z.const('mp3')]).default('wav').description('Container format; raw pcm is not supported because it cannot be labelled with a decodable MIME.'),
-  timeoutMs: z.number().min(1000).max(60000).default(8000).description('Per-sentence timeout; slower counts as unavailable.'),
-  fallback: z.union([z.const('none'), z.const('vits'), z.const('kokoro')]).default('none').description('Local engine used while the server is unreachable or slow.'),
+  fallback: z.union([z.const('none'), z.const('kokoro'), z.const('moss'), z.const('vits')]).default('none').description('Local engine used while the server is unreachable or slow.'),
   fallbackVoice: z.string().default('').description('Voice for the fallback engine (empty = its default).'),
 })
 
@@ -688,10 +644,10 @@ export const Config: z<Config> = z.object({
   enabled: z.boolean().default(true),
   cacheDir: z.string().default(defaultModelCacheDir()),
   modelHost: z.string().default('https://huggingface.co'),
-  ttsEngine: z.union(TTS_ENGINE_KINDS.map((k) => z.const(k)) as [z<TtsEngineKind>, ...Array<z<TtsEngineKind>>]).default(VOICE_SETTINGS_DEFAULTS.ttsEngine),
+  ttsEngine: z.union([...TTS_ENGINE_KINDS, ...LEGACY_TTS_ENGINE_KINDS].map((k) => z.const(k))).default(VOICE_SETTINGS_DEFAULTS.ttsEngine),
   openaiTts: OpenAiTtsConfig,
-  mimoTts: MimoTtsConfig,
-  kokoroModel: z.union([z.const('int8'), z.const('fp32')]).default(VOICE_SETTINGS_DEFAULTS.kokoroModel),
+
+
   allowLan: z.boolean().default(false),
   asrReplacements: z.array(AsrReplacementSchema).default([]),
   allowCustomModelHost: z.boolean().default(false),
@@ -725,10 +681,11 @@ export const Config: z<Config> = z.object({
   shortcut: z.string().default('Ctrl+Shift+V'),
   composerShortcut: z.string().default('Alt+Enter'),
   spokenFormat: z.boolean().default(true),
-  senseVoice: z.boolean().default(true),
+  asrModel: z.union([...asrModelChoices(), z.const('zipformer')]).default(DEFAULT_ASR_MODEL),
+  retranscribe: z.boolean(),
+  senseVoice: z.boolean(),
   wakeWord: z.string().default(''),
   toolBeep: z.boolean().default(false),
-  senseITN: z.boolean().default(true),
   captionFontSize: z.union([z.const(0), z.const(1), z.const(2), z.const(3)]).default(0),
   captionMaxWidth: z.union([z.const(0), z.const(1), z.const(2)]).default(1),
   backchannelYield: z.boolean().default(true),
@@ -746,17 +703,22 @@ export const Config: z<Config> = z.object({
  */
 function voiceSettingsFromConfig(config: Config): VoiceSettingsValue {
   const {
-    ttsEngine, kokoroModel, voice, rate, interruptLevel, silenceMs,
+    ttsEngine, voice, rate, interruptLevel, silenceMs,
     idleTimeoutMinutes, modelHost, autoSend, autoSendDelayMs, autoResume, mode, readAloud, showCaptions, showStatusBar, bargeInMode,
-    echoGateDb, shortcut, composerShortcut, spokenFormat, senseVoice, wakeWord, toolBeep,
-    senseITN, captionFontSize, captionMaxWidth, backchannelYield, yieldMs, bargeInSalvage, llmCorrect,
+    echoGateDb, shortcut, composerShortcut, spokenFormat, asrModel, retranscribe, senseVoice, wakeWord, toolBeep,
+    captionFontSize, captionMaxWidth, backchannelYield, yieldMs, bargeInSalvage, llmCorrect,
     asrReplacements,
   } = config
+  const tts = migrateTtsSettings({ ttsEngine, voice })
   return {
-    ttsEngine, kokoroModel, voice, rate, interruptLevel, silenceMs,
+    ttsEngine: asTtsEngineKind(tts.ttsEngine),
+    voice: tts.voice,
+    rate, interruptLevel, silenceMs,
     idleTimeoutMinutes, modelHost, autoSend, autoSendDelayMs, autoResume, mode, readAloud, showCaptions, showStatusBar, bargeInMode,
-    echoGateDb, shortcut, composerShortcut, spokenFormat, senseVoice, wakeWord, toolBeep,
-    senseITN, captionFontSize, captionMaxWidth, backchannelYield, yieldMs, bargeInSalvage, llmCorrect,
+    echoGateDb, shortcut, composerShortcut, spokenFormat, wakeWord, toolBeep,
+    asrModel: isAsrModel(asrModel) ? asrModel : DEFAULT_ASR_MODEL,
+    retranscribe: retranscribe ?? senseVoice ?? DEFAULT_RETRANSCRIBE,
+    captionFontSize, captionMaxWidth, backchannelYield, yieldMs, bargeInSalvage, llmCorrect,
     asrReplacements,
     // E1：预设无 Config 基线（用户覆盖层专属），默认空 = 手动。
     openaiPreset: '',
@@ -785,6 +747,7 @@ type LegacySettingsRegister = (ns: unknown, schema: unknown, opts?: unknown) => 
 export function apply(ctx: Context, config: Config): void {
   // --- 全局单活指针（Q9）：会话级状态，非全局默认、非独立会话类型（Q1）。 ---
   let activeVoiceSession: string | null = null
+  let activeAsrModel: AsrModel | null = null
   /** 客户端上报的当前可见会话（POST /focus）：readAloud=always 只朗读它的回复。
    *  focusedTabId：上报它的标签页——同一会话开在多个标签页时只有这一个播放，防多声部叠播。 */
   let focusedSessionId: string | null = null
@@ -1025,6 +988,7 @@ export function apply(ctx: Context, config: Config): void {
   let settingsScopeRef: SettingsScopeLike | null = null
   let vset: VoiceSettingsValue
   const SETTING_KEYS = Object.keys(VOICE_SETTINGS_DEFAULTS)
+  const LEGACY_SETTING_KEYS = [...SETTING_KEYS, 'senseVoice', 'senseITN', 'kokoroModel']
   // profileContext 仅新宿主提供且需 inject 才能属性访问（旧宿主直接读会抛 "cannot get property without inject"），
   // 故用 ctx.get 可选查找并兜底；取不到则回退 $DSH_HOME / ~/.dsh。
   const profileHome = ((): unknown => {
@@ -1037,7 +1001,7 @@ export function apply(ctx: Context, config: Config): void {
   const settingsFile = settingsFilePath(profileHome)
   /** 路径 B：以 Config 为默认值，叠加覆盖层并经 schema 校验/补全（非法值抛 ValidationError）。 */
   const resolveSettings = (o: Record<string, unknown>): VoiceSettingsValue =>
-    (createVoiceSettingsSchema(voiceSettingsFromConfig(config)) as unknown as (data: unknown) => VoiceSettingsValue)(o)
+    (createVoiceSettingsSchema(voiceSettingsFromConfig(config)) as unknown as (data: unknown) => VoiceSettingsValue)(migrateAsrSettings(o))
   let overrides: Record<string, unknown> = {}
   if (useLegacySettings && legacySettings && typeof legacySettings.register === 'function') {
     const settingsScope = legacySettings.register.call(
@@ -1052,7 +1016,7 @@ export function apply(ctx: Context, config: Config): void {
     )
     // 旧宿主/部分实现可能只回已存键：经 schema 归一补齐默认值（否则新增设置键在此路径下 undefined）。
     // 整份非法时**逐键**丢弃坏键（与路径 B 同口径）：一个越界值不得清空用户全部设置。
-    const fromScope = (settingsScope.get() ?? {}) as unknown as Record<string, unknown>
+    const fromScope = migrateTtsSettings((settingsScope.get() ?? {}) as unknown as Record<string, unknown>)
     try {
       vset = resolveSettings(fromScope)
     } catch (e) {
@@ -1072,13 +1036,13 @@ export function apply(ctx: Context, config: Config): void {
     settingsScopeRef = settingsScope
   } else {
     // 路径 B 用户设置：Config 基线 ⊕ 覆盖层文件（settings-store.ts 文件头说明为何不走官方存储）。
-    const loaded = readOverrides(settingsFile, SETTING_KEYS)
+    const loaded = readOverrides(settingsFile, LEGACY_SETTING_KEYS)
     if (loaded.warn) console.warn(`[dsh-voice-mode] ignoring settings overlay ${settingsFile}: ${redactSecrets(loaded.warn)}`)
     // 首次运行（覆盖层文件尚不存在）：从 dsh ≤0.1.6 留下的 settings.yaml(.imported) 的 voice-mode 段迁移一次，
     // 落盘后即以覆盖层为准（要恢复默认请把文件内容改成 {}，勿删除，否则会再次迁移）。
     let migrated = false
     if (!loaded.exists) {
-      const legacy = readLegacyVoiceSettings(dirname(settingsFile), SETTING_KEYS)
+      const legacy = readLegacyVoiceSettings(dirname(settingsFile), LEGACY_SETTING_KEYS)
       if (Object.keys(legacy).length > 0) {
         loaded.values = legacy
         migrated = true
@@ -1086,7 +1050,9 @@ export function apply(ctx: Context, config: Config): void {
     }
     // 逐键校验：升级后某键的取值范围变化时只丢弃该键（回落到 Config 基线），不连累用户其余覆盖。
     const valid: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(loaded.values)) {
+    migrated ||= loaded.values.asrModel === 'zipformer' || 'senseVoice' in loaded.values || 'senseITN' in loaded.values ||
+      'kokoroModel' in loaded.values || isLegacyTtsEngine(loaded.values.ttsEngine)
+    for (const [k, v] of Object.entries(migrateTtsSettings(migrateAsrSettings(loaded.values)))) {
       try {
         resolveSettings({ [k]: v })
         valid[k] = v
@@ -1100,7 +1066,7 @@ export function apply(ctx: Context, config: Config): void {
       if (migrated) {
         try {
           writeOverrides(settingsFile, valid)
-          console.log(`[dsh-voice-mode] migrated ${Object.keys(valid).length} setting(s) from the legacy settings.yaml to ${settingsFile}`)
+          console.log(`[dsh-voice-mode] migrated ${Object.keys(valid).length} legacy setting(s) to ${settingsFile}`)
         } catch (e) {
           console.warn(`[dsh-voice-mode] legacy settings migration could not be saved (still in effect for this run): ${redactSecrets(e)}`)
         }
@@ -1124,17 +1090,15 @@ export function apply(ctx: Context, config: Config): void {
     })
   }
   rebuildReplacer(vset.asrReplacements ?? [])
-  // --- zipformer2 流式 ASR runtime（模型懒下载 + SHA256 校验，§8.3）。 ---
+  // --- 本地流式 ASR 与独立 VAD。 ---
   // modelHost 用 getter：下载期读取最新设置（国内可切 hf-mirror，无需改 YAML）。
   const asr = createAsrRuntime({
     cacheDir: config.cacheDir,
     modelHost: () => vset.modelHost,
-    // P4：SenseVoice 定稿重译开关（实时读取，关闭则不下载/不创建模型）。
-    senseVoice: () => vset.senseVoice,
+    asrModel: () => activeAsrModel ?? vset.asrModel,
+    retranscribe: () => vset.retranscribe,
     // 断句静音阈值（实时读取）：端点 VAD minSilenceDuration 跟随设置。
     silenceMs: () => vset.silenceMs,
-    // 批 2：SenseVoice ITN 实时读取；变更触发 worker 重建。
-    senseITN: () => vset.senseITN,
     allowCustomHost: config.allowCustomModelHost,
     broadcast,
     // 批 7N（ADR-0006）：打断方式 getter（实时读设置）；manual 模式下 feed 需 manualPressed=true。
@@ -1154,59 +1118,21 @@ export function apply(ctx: Context, config: Config): void {
   // 卸载/热重载时释放 ASR runtime（清段 + 定时器，防悬挂）并作废在途 /toggle 预热（I14）。
   let pluginDisposed = false
   let toggleGen = 0
-  /** 正在 warmupSense 的进入请求（用于「同会话取消」与「无关 no-op 不得误杀」的区分）。 */
+  /** 正在预热 ASR 的进入请求（用于「同会话取消」与「无关 no-op 不得误杀」的区分）。 */
   const enteringToggles = new Set<string>()
   ctx.effect(() => () => {
     pluginDisposed = true
     toggleGen++
     asr.dispose()
   })
-  // 预热 ASR 模型（后台非阻塞）：把「首次开语音 ~5s 模型加载」前移到 host 启动。
-  // I1（Issue #15 审查 Important）：早年实现只写「仅本地模型已缓存才预热」，代码却
-  // 无条件 `void asr.warmup()`——warmup 内部走 ensureModels()，缺文件即触发全量下载，
-  // 于是宿主每次启动都后台静默拉 ~390MB，config.enabled=false 时也照下。此处把注释
-  // 语义兑现为门控：总开关关闭不预热；模型文件不齐同样不预热（留给首次识别时的懒
-  // 下载——进度在设置页可见，且用户已显式表达过使用意图）。
-  const warmupAsrIfCached = (): void => {
-    if (!config.enabled) return
-    const st = asr.modelStatus()
-    if (!st.asr.ready || !st.vad.ready) return
-    // SenseVoice 仅在开启时参与预热（warmup() 同语义），未开不要求其文件齐备。
-    if (st.sense.enabled && !st.sense.ready) return
-    void asr.warmup()
-  }
-  warmupAsrIfCached()
+  // 仅在进入语音模式或用户手动准备时加载 Qwen 权重。
 
-  // --- TTS 引擎工厂（fork：edge 云端 / vits 本地中文 / kokoro 本地中英；设置面板即时切换）。 ---
+  // --- TTS 引擎工厂（fork：Edge 云端 / OpenAI 兼容 / 本地模型；设置面板即时切换）。 ---
   const makeEngine = (kind: TtsEngineKind): TtsEngine => {
     // 用 vset 而非 config：设置层覆盖过的音色/语速在构造期就正确（A3 审计 Minor）。
     if (kind === 'edge') return new EdgeTtsEngine(vset.voice, vset.rate)
-    if (kind === 'mimo') {
-      // A1 审计 Blocker：独立 mimoTts 配置（绝不复用 openaiTts.apiKey，避免跨厂商密钥外泄）。
-      const m = config.mimoTts
-      const fb = m.fallback
-      return new MimoTtsEngine({
-        // 设置卡片里填的 key 优先（留空则回落到配置文件 mimoTts.apiKey）；key 只在宿主侧。
-        apiKey: (vset.mimoApiKey ?? '').trim() || m.apiKey,
-        baseUrl: m.baseUrl,
-        model: m.model,
-        voice: m.voice,
-        instructions: m.instructions,
-        responseFormat: m.responseFormat,
-        timeoutMs: m.timeoutMs,
-        fallback:
-          fb === 'none'
-            ? undefined
-            : () => {
-                const engine = makeEngine(fb === 'vits' ? 'vits' : 'kokoro')
-                if (m.fallbackVoice) engine.updateVoice(m.fallbackVoice, vset.rate)
-                return engine
-              },
-      })
-    }
     if (kind === 'openai') {
       const o = config.openaiTts
-      const fallbackKind = o.fallback
       // 构造期只计算「预设 > 配置文件」基线音色（voice 传 ''）；设置层自定义音色由外层
       // queue.updateVoice(vset.voice, vset.rate) 统一叠加，确保清空自定义音色时能回落预设/默认而不残留旧值。
       const resolved = resolveOnlineTts(
@@ -1230,33 +1156,23 @@ export function apply(ctx: Context, config: Config): void {
         responseFormat: o.responseFormat,
         timeoutMs: o.timeoutMs,
         fallback:
-          fallbackKind === 'none'
+          o.fallback === 'none'
             ? undefined
             : () => {
-                const local = makeEngine(fallbackKind)
-                if (o.fallbackVoice) local.updateVoice(o.fallbackVoice, vset.rate)
+                const local = makeEngine('kokoro')
+                if (o.fallbackVoice && o.fallback !== 'moss') local.updateVoice(o.fallbackVoice, vset.rate)
                 return local
               },
       })
     }
-    if (kind === 'kokoro') {
-      return createSherpaKokoroEngine({
-        cacheDir: config.cacheDir,
-        modelHost: normalizedModelHost,
-        allowCustomHost: config.allowCustomModelHost,
-        model: vset.kokoroModel,
-        broadcast,
-      })
-    }
-    return createSherpaVitsEngine({
+    return createSherpaKokoroEngine({
       cacheDir: config.cacheDir,
       modelHost: normalizedModelHost,
       allowCustomHost: config.allowCustomModelHost,
       broadcast,
     })
   }
-  let engineKind: TtsEngineKind = asTtsEngineKind(vset.ttsEngine ?? config.ttsEngine)
-  let activeKokoroModel: KokoroModel = vset.kokoroModel
+  let engineKind: TtsEngineKind = vset.ttsEngine
 
   // --- TTS 队列（§8.4）：逐句合成后经 SSE 广播；epoch 机制支撑打断。 ---
   const queue = new TtsQueue({
@@ -1278,7 +1194,6 @@ export function apply(ctx: Context, config: Config): void {
   /** 云朗读鉴权状态（仅供 UI 提示，不改变引擎行为）：是否需要 key、当前是否已有 key。 */
   const ttsKeyState = (): { keyRequired: boolean; keyPresent: boolean } => {
     const st = queue.status()
-    if (st.engine === 'mimo') return { keyRequired: true, keyPresent: st.keyPresent === true }
     if (st.engine === 'openai') return { keyRequired: presetRequiresKey(vset.openaiPreset), keyPresent: st.keyPresent === true }
     return { keyRequired: false, keyPresent: false }
   }
@@ -1360,10 +1275,6 @@ export function apply(ctx: Context, config: Config): void {
   })
   // 设置变化即时生效（applies 'live'）：音色/语速直接热更换；引擎切换重建引擎并
   // 清空在途队列（fork 新增）；其余在下次进入生效。
-  // 批 A：先取 prev 再赋值 vset（顺序敏感——next.xxx !== prev.xxx 同一引用比较恒 false
-  // 会导致 markStale 永远不被调）；ASR 字段（ITN/senseVoice）
-  // 任一变化 → asr.markStale() 让现有 fingerprint-gated lazy 重建路径（asr-host.ts:396-401）
-  // 下次自动触发，避开主动 free 破坏 I1 的反模式。
   /**
    * 远端引擎配置体检（启动 + 引擎重建时各一次）。
    * 目的：配置漏填时**日志里能直接看到原因**（日志完备），与 UI 的可行动提示互相印证；
@@ -1371,9 +1282,7 @@ export function apply(ctx: Context, config: Config): void {
    * 注意：宿主日志**必须英文**（strings-coverage 的 CJK 红线：用户可见文案才走词典）。
    */
   const checkRemoteConfig = (kind: TtsEngineKind): void => {
-    if (kind === 'mimo' && !((vset.mimoApiKey ?? '').trim() || config.mimoTts?.apiKey)) {
-      console.warn('[dsh-voice-mode] tts engine is mimo but no key is configured (settings or mimoTts.apiKey): synthesis will fail (falls back to local if configured)')
-    } else if (kind === 'openai') {
+    if (kind === 'openai') {
       const o = config.openaiTts
       const r = resolveOnlineTts(
         { presetId: vset.openaiPreset ?? '', baseUrl: vset.openaiBaseUrl ?? '', model: vset.openaiModel ?? '', apiKey: vset.openaiApiKey ?? '', apiKeys: (vset.openaiApiKeys ?? {}) as Record<string, string>, voice: vset.voice },
@@ -1403,29 +1312,17 @@ export function apply(ctx: Context, config: Config): void {
     vset = next
     // 显示类设置即时同步到所有标签页（不论从哪个标签页/哪条设置路径改的）。
     broadcast('display', displaySettings())
-    const reason = engineRebuildReason(prev, next, engineKind, activeKokoroModel)
+    const reason = engineRebuildReason(prev, next, engineKind)
     if (reason === 'engine-switch') {
-      engineKind = next.ttsEngine as TtsEngineKind
-      // 切到 kokoro 时同步当前精度：否则紧接着的 updateVoice 之后再来一次无谓重建（A3 Minor）。
-      if (engineKind === 'kokoro') activeKokoroModel = next.kokoroModel
+      engineKind = next.ttsEngine
       checkRemoteConfig(engineKind)
       queue.setEngine(makeEngine(engineKind))
-    } else if (reason === 'mimo-key') {
-      checkRemoteConfig('mimo')
-      queue.setEngine(makeEngine('mimo'))
-    } else if (reason === 'kokoro-model') {
-      // Kokoro 精度切换：重建引擎指向另一模型目录（已缓存则即时，否则下次下载）。
-      activeKokoroModel = next.kokoroModel
-      queue.setEngine(makeEngine('kokoro'))
     } else if (reason === 'openai-config') {
       // E1：预设/端点/模型/key 任一变化重建远程引擎。
       checkRemoteConfig('openai')
       queue.setEngine(makeEngine('openai'))
     }
     queue.updateVoice(next.voice, next.rate)
-    if (next.senseITN !== prev.senseITN || next.senseVoice !== prev.senseVoice) {
-      asr.markStale()
-    }
     // P1-3：词表变更热重建 replacer（命中计数随之清零，UI 标注“本次生效以来”）。
     // JSON 比对（数组小）：不同路径 vset 对象恒新，引用比对恒真会误清零。
     if (JSON.stringify(next.asrReplacements ?? []) !== JSON.stringify(prev.asrReplacements ?? [])) {
@@ -1477,6 +1374,7 @@ export function apply(ctx: Context, config: Config): void {
       ownerYieldTimer = null
     }
     activeVoiceSession = null
+    activeAsrModel = null
     activeTabId = null
     // 保留递增的句子序号，客户端重进后仍能拒绝迟到的旧音频。
     queue.cancel(sid)
@@ -1708,7 +1606,8 @@ export function apply(ctx: Context, config: Config): void {
             // P1-2：入口探针还要判「预设音色」。ttsEngine 本就在下方载荷里；
             // 此前探针只能读设置卡快照——0.1.7+ 只有首个订阅者才触发加载，未开过设置的用户
             // 快照恒 loading，探针从未生效（T5 审计 B①）。这里补 openaiPreset 即可闭环。
-            senseVoice: vset.senseVoice,
+            asrModel: activeAsrModel ?? vset.asrModel,
+            retranscribe: vset.retranscribe,
             interruptLevel: currentInterrupt(),
             silenceMs: vset.silenceMs,
             idleTimeoutMinutes: vset.idleTimeoutMinutes,
@@ -1735,7 +1634,6 @@ export function apply(ctx: Context, config: Config): void {
             bargeInSalvage: vset.bargeInSalvage,
             llmCorrect: vset.llmCorrect,
             yieldMs: vset.yieldMs,
-            senseITN: vset.senseITN,
             cacheDir: config.cacheDir,
             ttsEngine: currentEngine(),
             openaiPreset: vset.openaiPreset,
@@ -1964,13 +1862,11 @@ export function apply(ctx: Context, config: Config): void {
               return
             }
             // 代际只对「会真正改变状态」的请求推进：no-op off / 403 / disabled 不得误杀
-            // 正在 warmupSense 的合法 enter（2026-11-20 复核：off 'nope' 曾让 enter 返回 stale）。
+            // 正在预热的合法 enter（2026-11-20 复核：off 'nope' 曾让 enter 返回 stale）。
+            const nextAsrModel = recover && activeVoiceSession === sessionId ? activeAsrModel ?? vset.asrModel : vset.asrModel
             const myToggleGen = ++toggleGen
             enteringToggles.add(sessionId)
-            // 批 E：SenseVoice 预热前置 enterMode（5s 上限）——让用户进 voice mode 时
-            // 228MB SenseVoice worker 已就绪，避免冷启动撞 finalize 时 20s race timeout
-            // 降级 zipformer 流式 token flush 不完整（B5 辅因候选 3）。失败/超时静默 fallback。
-            await asr.warmupSense()
+            await asr.warmupAsr(nextAsrModel)
             // I14：预热期间若发生更新的 /toggle（例如用户立即取消或切换他会话）或插件卸载，不再复活旧请求。
             const enterStale = pluginDisposed || myToggleGen !== toggleGen
             enteringToggles.delete(sessionId)
@@ -1990,6 +1886,7 @@ export function apply(ctx: Context, config: Config): void {
             // 撞上 client 残留拒绝线导致新句全被拒（静音）。
             const previous = activeVoiceSession
             activeVoiceSession = sessionId
+            activeAsrModel = nextAsrModel
             activeVoiceLang = normalizePromptLang(langRaw)
             // B2：记录 owner tab；新 tab 进入即接管探活归属。
             activeTabId = tabId ?? null
@@ -2005,6 +1902,7 @@ export function apply(ctx: Context, config: Config): void {
               // （防 Map 增长 + 重入后首帧被去重）。
               clearTurnState(previous)
             }
+            asr.releaseUnusedQwen(nextAsrModel)
             broadcast('mode', { active: activeVoiceSession, ownerTabId: activeTabId })
           } else {
             // 只有「真的会改变状态」的 off 才推进代际：同一会话的活跃/在途进入都可被取消；
@@ -2042,14 +1940,14 @@ export function apply(ctx: Context, config: Config): void {
       handler: (req: IncomingMessage, res: ServerResponse) => {
         if (denyNonLoopback(req, res)) return
         // 只接受同源 POST：跨站 <img src> 的 GET 不带 Origin，sameOriginRequest 会放行，
-        // 仅靠跨源校验挡不住「别的网页让本机悄悄下载 ~388MB」，故先要求 POST。
+        // 仅靠跨源校验挡不住别的网页触发模型下载，故先要求 POST。
         if (req.method !== 'POST') {
           res.setHeader('allow', 'POST')
           respondJson(res, 405, { code: 'method_not_allowed', error: 'POST required' })
           return
         }
         if (denyCrossOrigin(req, res)) return
-        // I14 同口径：手动重试会触发约 388MB 模型下载/落盘，allowLan=true 时仍恒要求回环并限流。
+        // I14 同口径：手动重试可触发模型下载/落盘，allowLan=true 时仍恒要求回环并限流。
         if (!isLoopbackRequest(req)) {
           respondJson(res, 403, { code: 'forbidden', error: 'model cache writes are loopback-only' })
           return
@@ -2058,22 +1956,30 @@ export function apply(ctx: Context, config: Config): void {
           respondJson(res, 429, { code: 'rate_limited', error: 'rate limited' })
           return
         }
-        // 镜像切换/下载失败后手动重试（设置面板按钮）。禁用态不得触发 ~388MB 下载。
+        // 镜像切换/下载失败后手动重试（设置面板按钮）。禁用态不得触发下载。
         if (!config.enabled) {
           respondJson(res, 403, { code: 'voice_disabled', error: 'voice mode disabled' })
           return
         }
         collectBody(req, res, MAX_JSON_BODY, (body) => {
-          let kind: 'asr' | 'vad' | 'sense' = 'asr'
+          let kind: 'asr' | 'vad' | 'qwen' = 'asr'
+          let qwenModel: AsrModel | undefined
           try {
-            const p = JSON.parse(body || '{}') as { kind?: unknown }
+            const p = JSON.parse(body || '{}') as { kind?: unknown; model?: unknown }
             if (p.kind === undefined) {
               // 缺省 asr（兼容设置面板旧调用）；显式非法 kind → 400（fuzz：数组/非法不再静默默认）。
-            } else if (p.kind === 'vad' || p.kind === 'sense' || p.kind === 'asr') {
+            } else if (p.kind === 'vad' || p.kind === 'asr' || p.kind === 'qwen') {
               kind = p.kind
             } else {
               respondJson(res, 400, { code: 'bad_request', error: 'invalid kind' })
               return
+            }
+            if (p.model !== undefined) {
+              if (kind !== 'qwen' || !isAsrModel(p.model)) {
+                respondJson(res, 400, { code: 'bad_request', error: 'invalid Qwen ASR model' })
+                return
+              }
+              qwenModel = p.model
             }
           } catch {
             respondJson(res, 400, { code: 'bad_request', error: 'invalid json' })
@@ -2083,7 +1989,7 @@ export function apply(ctx: Context, config: Config): void {
           // retryModel 内部虽已自行捕获，但 broadcast/ensure 路径的同步抛（如宿主 SSE
           // 监听器抛错）会逃逸成未处理 rejection——HTTP 永不响应，设置面板按钮转圈到超时。
           void asr
-            .retryModel(kind)
+            .retryModel(kind, qwenModel)
             .then((done) => {
               respondJson(res, 200, { ok: done, kind })
             })
@@ -2122,13 +2028,10 @@ export function apply(ctx: Context, config: Config): void {
           return
         }
         collectBody(req, res, MAX_JSON_BODY, (body) => {
-          // 清理本地 TTS 引擎模型缓存（vits/kokoro），下一句合成重新下载。
-          let engine: 'vits' | 'kokoro' = 'vits'
+          const engine = 'kokoro'
           try {
             const p = JSON.parse(body || '{}') as { engine?: unknown }
-            // 本地引擎判定走单一真源（engine-kind）；加新本地引擎不必再改这里。
-            if (isLocalEngine(p.engine)) engine = p.engine as 'vits' | 'kokoro'
-            else {
+            if (p.engine !== engine) {
               respondJson(res, 400, { code: 'bad_request', error: 'invalid engine' })
               return
             }
@@ -2136,16 +2039,7 @@ export function apply(ctx: Context, config: Config): void {
             respondJson(res, 400, { code: 'bad_request', error: 'invalid json' })
             return
           }
-          // M13（Issue #15 审查 Minor）：kokoro 的两个精度目录都删，不只删当前精度。
-          // int8 与 fp32 是不同缓存目录、可同时保留（tts-local.ts:29-30）；早年只删
-          // `kokoroModelDir(vset.kokoroModel)`——用户从 int8 切到 fp32 后点「清理」，
-          // 只清掉当前那一个，另一个精度的旧模型永久占着 ~300MB 且界面上毫无体现
-          // （「已清理」与磁盘实际占用对不上）。一并删除才与按钮语义一致。
-          const dirs =
-            engine === 'kokoro'
-              ? [kokoroModelDir('int8'), kokoroModelDir('fp32')].map((d) => join(config.cacheDir, d))
-              : [join(config.cacheDir, TTS_MODEL_REPO)]
-          void Promise.all(dirs.map((dir) => rm(dir, { recursive: true, force: true })))
+          void rm(join(config.cacheDir, KOKORO_MODEL_DIR_FP32), { recursive: true, force: true })
             .then(() => {
               // 清理的是当前引擎：重建引擎（下一句合成触发重新下载/init）。
               if (engineKind === engine) {
@@ -2189,11 +2083,11 @@ export function apply(ctx: Context, config: Config): void {
           return
         }
         collectBody(req, res, MAX_JSON_BODY, (body) => {
-          let engine: 'vits' | 'kokoro' = 'vits'
+          let engine: LocalTtsModel
           try {
             const p = JSON.parse(body || '{}') as { engine?: unknown }
             // 本地引擎判定走单一真源（engine-kind）；加新本地引擎不必再改这里。
-            if (isLocalEngine(p.engine)) engine = p.engine as 'vits' | 'kokoro'
+            if (isLocalEngine(p.engine)) engine = p.engine
             else {
               respondJson(res, 400, { code: 'bad_request', error: 'invalid engine' })
               return

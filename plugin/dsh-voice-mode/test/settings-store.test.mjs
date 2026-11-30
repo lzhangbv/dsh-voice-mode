@@ -12,6 +12,7 @@ import { mkdtempSync, readFileSync, writeFileSync, statSync, readdirSync } from 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { migrateAsrSettings } from '../src/voice-defaults.ts'
 
 const root = join(import.meta.dirname, '..')
 const work = mkdtempSync(join(tmpdir(), 'vm-settings-store-'))
@@ -81,6 +82,14 @@ t('读：落盘文件中的未知键被过滤', () => {
 })
 
 console.log('旧 settings.yaml 迁移')
+t('保留用户的二次识别偏好并迁移已退役的 ASR 型号', () => {
+  assert.deepEqual(migrateAsrSettings({ asrModel: 'zipformer', senseVoice: true, senseITN: false, rate: 1.1 }), {
+    asrModel: 'qwen3-asr-1.7b', retranscribe: true, rate: 1.1,
+  })
+  assert.deepEqual(migrateAsrSettings({ asrModel: 'qwen3-asr', retranscribe: false, senseVoice: true }), {
+    asrModel: 'qwen3-asr', retranscribe: false,
+  })
+})
 const LEGACY = [
   'permission:',
   '  defaultPreset: danger-full-access',

@@ -159,23 +159,6 @@ await buildAtomically({
   logLevel: 'info',
 })
 
-// --- SenseVoice 定稿解码 worker（P4-1 离主线程）：独立 ESM，主线程 new Worker 加载 ---
-// R14 Minor-4：走 buildAtomically——与 tts-vits-worker.cjs 同型「运行期被 new Worker
-// 加载的产物」，直接 build 覆盖存在「写一半被加载」窗口（热重载/预览恰在 rebuild 期间
-// 起 worker → 加载到半截文件 → worker 线程 MODULE_NOT_FOUND/语法错，真机实测复现过多例）。
-await buildAtomically({
-  entryPoints: ['src/sense-worker.ts'],
-  outfile: join(outdir, 'sense-worker.mjs'),
-  bundle: true,
-  format: 'esm',
-  platform: 'node',
-  external: [
-    'sherpa-onnx',
-    'node:*',
-  ],
-  logLevel: 'info',
-})
-
 // --- AudioWorklet（客户端采集）：独立 IIFE 字符串，经 define 注入 client bundle，
 //     运行时用 Blob URL 交给 audioCtx.audioWorklet.addModule 加载（浏览器仅服务 client.js）。 ---
 const workletBuild = await build({
@@ -232,8 +215,7 @@ import type z from '@deepseek-ai/schemastery'
 export declare const name = 'voice-mode'
 export declare const inject: string[]
 
-export type TtsEngineKind = 'edge' | 'vits' | 'kokoro' | 'openai' | 'mimo'
-export type KokoroModel = 'int8' | 'fp32'
+export type TtsEngineKind = 'edge' | 'kokoro' | 'openai'
 
 export interface AsrReplacement {
   from: string[]
@@ -249,29 +231,14 @@ export interface OpenAiTtsConfig {
   instructions: string
   responseFormat: 'mp3' | 'wav'
   timeoutMs: number
-  fallback: 'none' | 'vits' | 'kokoro'
+  fallback: 'none' | 'kokoro' | 'moss' | 'vits'
   fallbackVoice: string
 }
 
 export declare const OpenAiTtsConfig: z<OpenAiTtsConfig>
 
-export interface MimoTtsConfig {
-  apiKey: string
-  baseUrl: string
-  model: string
-  voice: string
-  instructions: string
-  responseFormat: 'wav' | 'mp3'
-  timeoutMs: number
-  fallback: 'none' | 'vits' | 'kokoro'
-  fallbackVoice: string
-}
-
-export declare const MimoTtsConfig: z<MimoTtsConfig>
-
 export interface VoiceSettingsValue {
   ttsEngine: TtsEngineKind
-  kokoroModel: KokoroModel
   voice: string
   rate: number
   interruptLevel: 0 | 1 | 2
@@ -290,10 +257,10 @@ export interface VoiceSettingsValue {
   shortcut: string
   composerShortcut: string
   spokenFormat: boolean
-  senseVoice: boolean
+  asrModel: 'qwen3-asr' | 'qwen3-asr-1.7b'
+  retranscribe: boolean
   wakeWord: string
   toolBeep: boolean
-  senseITN: boolean
   captionFontSize: 0 | 1 | 2 | 3
   captionMaxWidth: 0 | 1 | 2
   backchannelYield: boolean
@@ -316,10 +283,8 @@ export interface Config {
   enabled: boolean
   cacheDir: string
   modelHost: string
-  ttsEngine: TtsEngineKind
-  kokoroModel: KokoroModel
+  ttsEngine: TtsEngineKind | 'vits' | 'mimo' | 'moss'
   openaiTts: OpenAiTtsConfig
-  mimoTts: MimoTtsConfig
   allowLan: boolean
   asrReplacements: AsrReplacement[]
   allowCustomModelHost: boolean
@@ -340,10 +305,11 @@ export interface Config {
   shortcut: string
   composerShortcut: string
   spokenFormat: boolean
-  senseVoice: boolean
+  asrModel: 'zipformer' | 'qwen3-asr' | 'qwen3-asr-1.7b'
+  retranscribe?: boolean
+  senseVoice?: boolean
   wakeWord: string
   toolBeep: boolean
-  senseITN: boolean
   captionFontSize: 0 | 1 | 2 | 3
   captionMaxWidth: 0 | 1 | 2
   backchannelYield: boolean
@@ -363,4 +329,4 @@ export declare function apply(ctx: Context, config: Config): void
   renameSync(dtsTmp, dtsOut)
 }
 
-console.log(`[dsh-voice-mode] build done: ${outdir}/index.js (host) + ${outdir}/index.d.ts + ${outdir}/sense-worker.mjs + ${outdir}/tts-vits-worker.cjs + ${outdir}/client.js (browser)`)
+console.log(`[dsh-voice-mode] build done: ${outdir}/index.js (host) + ${outdir}/index.d.ts + ${outdir}/tts-vits-worker.cjs + ${outdir}/client.js (browser)`)

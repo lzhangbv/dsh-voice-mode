@@ -1,17 +1,4 @@
-/**
- * fork 新增：本地 TTS 引擎（sherpa-onnx，回复文本不出本机）。
- *
- * 两种本地引擎：
- *  - vits：vits-zh-ll（纯中文，5 说话人，约 130MB），WASM 运行时；
- *  - kokoro：kokoro-int8-multi-lang-v1_1（中英多语言，int8 约 109MB 主模型），
- *    sherpa-onnx-node 原生 addon（无 WASM 内存上限，连续合成不崩、无每 3 句重启）。
- *
- * 合成跑在独立子进程（fork → lib/tts-vits-worker.cjs）——sherpa 的 generate()
- * 是同步 CPU 运算，主线程运行会阻塞事件循环、卡住文字流转发。
- * 主线程只做模型下载/校验与消息转发，文字照常流畅、声音跟着读。
- *
- * 输出：PCM → WAV（PCM16）→ 经 SSE base64 下发，client 按 audio/wav 播放。
- */
+/** Kokoro FP32 CPU synthesis. Model checks and IPC run in the host; inference runs in a dedicated Node process. */
 import { fork, type ChildProcess } from 'node:child_process'
 import { NativeRuntimeUnavailableError, resolveNativeRuntime } from './tts-runtime.ts'
 import { fileURLToPath } from 'node:url'
@@ -20,40 +7,11 @@ import { statSync } from 'node:fs'
 import { ensureModelFile, ensureModelTree, type ModelFileSpec } from './models.ts'
 import type { TtsEngine, TtsEngineStatus, TtsFileStatus } from './tts-queue.ts'
 import { parseEmotionTags } from './emotion.ts'
+import { DEFAULT_KOKORO_VOICE } from './voice-defaults.ts'
 
-export const TTS_MODEL_REPO = 'csukuangfj/sherpa-onnx-vits-zh-ll'
-export const KOKORO_MODEL_DIR_INT8 = 'csukuangfj/kokoro-int8-multi-lang-v1_1'
 export const KOKORO_MODEL_DIR_FP32 = 'csukuangfj/kokoro-multi-lang-v1_1'
-/** Kokoro 模型精度：int8（默认，CPU/低带宽友好）/ fp32（音质更好，GPU/大内存）。 */
-export type KokoroModel = 'int8' | 'fp32'
-/** 按精度取模型目录（int8 与 fp32 是不同缓存目录，可同时保留、切换无需重下）。 */
-export const kokoroModelDir = (m: KokoroModel): string => (m === 'fp32' ? KOKORO_MODEL_DIR_FP32 : KOKORO_MODEL_DIR_INT8)
-
-/** VITS 官方 SHA256（HF LFS 指针/内容哈希，固定）。 */
-const TTS_MODEL_FILES: ModelFileSpec[] = [
-  { file: 'model.onnx', sha256: '6c349bdd73dc928234dd7bc86929748bba32cd5264d32d915bf7b7aa0595965b' },
-  { file: 'lexicon.txt', sha256: 'b3a82f16b286c424953dea3686039e7ab465fa8e15d87ef8abd0ec69175beb21' },
-  { file: 'tokens.txt', sha256: '34b035b9aeb070df6188b022f29c00e0e142c7ade9f25611ced65db5e9cc8402' },
-  { file: 'G_multisperaker_latest.json', sha256: 'f31e4bf23827c3528fdf090fd7b6fb8e63333709b80670d40fa864f1fa9fadf3' },
-  { file: 'date.fst', sha256: 'eb8aa079ae3cb81d8f4404992f39d61a0cb990947512b5b8d1e54d1f6980e718' },
-  { file: 'phone.fst', sha256: '1ac2b6fa56b1442320c4de7db08353bab8963a2b57f365eebcdd3a2d3562f8d7' },
-  { file: 'number.fst', sha256: '743f402181fcfebf76cc2f0546b71fa26476e626fbe4e460fb7b4c3a7a8bd5bd' },
-]
-
-// 音色目录（name ↔ sid）来自单一数据源 voice-catalog.ts（客户端设置面板的显示标签也由它派生）。
-import { KOKORO_VOICES, VITS_SPEAKERS } from './voice-catalog.ts'
-export { KOKORO_VOICES, VITS_SPEAKERS }
-
-/** voice → sid（VITS）。接受数字 0-4 或说话人英文名；非法回退 0。 */
-export function voiceToSid(voice: string): number {
-  const v = String(voice ?? '').trim().toLowerCase()
-  if (/^\d+$/.test(v)) {
-    const n = Number(v)
-    if (n >= 0 && n < VITS_SPEAKERS.length) return n
-  }
-  const hit = VITS_SPEAKERS.find((s) => s.name.toLowerCase() === v)
-  return hit ? hit.sid : 0
-}
+import { KOKORO_VOICES } from './voice-catalog.ts'
+export { KOKORO_VOICES }
 
 /** voice → sid（Kokoro）。接受 0-102 数字或音色英文名；非法回退 48（小北）。 */
 export function kokoroVoiceToSid(voice: string): number {
@@ -96,10 +54,6 @@ export function pcmToWav(pcm: Buffer, sampleRate: number): Buffer {
 }
 
 export interface LocalEngineOptions {
-  /** 引擎种类：vits（纯中文）/ kokoro（中英多语言）。 */
-  kind: 'vits' | 'kokoro'
-  /** Kokoro 模型精度（仅 kokoro 生效；缺省 int8）。 */
-  model?: KokoroModel
   cacheDir: string
   /** 已规范化的模型源 origin getter（'' = 默认源）。 */
   modelHost: () => string
@@ -107,7 +61,7 @@ export interface LocalEngineOptions {
   broadcast: (event: string, payload: unknown) => void
   /**
    * 初始化失败后的冷却时长（毫秒；缺省 60s）。
-   * A2 审计 Minor：模型缺失时每句 3 次重试各自重跑 ensureReady（重新哈希/甚至重下 109-311MB），
+   * A2 审计 Minor：模型缺失时每句 3 次重试各自重跑 ensureReady（重新哈希/甚至重下 311MB），
    * 长回复会空转占泵。冷却期内后续句子立即失败，不再重跑校验。
    */
   initFailureCooldownMs?: number
@@ -133,26 +87,6 @@ interface EngineSpec {
   toSid: (voice: string) => number
 }
 
-const VITS_SPEC: EngineSpec = {
-  files: TTS_MODEL_FILES,
-  workerPaths: (dir) => ({
-    model: join(dir, 'model.onnx'),
-    lexicon: join(dir, 'lexicon.txt'),
-    tokens: join(dir, 'tokens.txt'),
-    date: join(dir, 'date.fst'),
-    phone: join(dir, 'phone.fst'),
-    number: join(dir, 'number.fst'),
-  }),
-  defaultVoice: 'suyingxue',
-  toSid: voiceToSid,
-}
-
-/**
- * Kokoro 校验清单。int8（默认）与 fp32 共用同一套 103 音色 voices.bin + 词典 + FST + espeak-ng-data
- * （字节一致，两 repo 实测 voices.bin SHA256 相同），唯一区别是主模型文件：
- *   - int8：model.int8.onnx（~109MB，CPU/低带宽友好，默认）
- *   - fp32：model.onnx（~311MB，音质更好，GPU/大内存）
- */
 const KOKORO_SHARED_FILES: ModelFileSpec[] = [
   { file: 'voices.bin', sha256: 'e64a5a581d8c2a350d848f51c3121657cd83aa07ed6109172177345874a7244c' },
   { file: 'tokens.txt', sha256: '931ab2df2400cd65d580a22402024c2347ced8ae9ea300e545144b1aacc48e14' },
@@ -164,8 +98,8 @@ const KOKORO_SHARED_FILES: ModelFileSpec[] = [
   { file: 'phone-zh.fst', sha256: '1ac2b6fa56b1442320c4de7db08353bab8963a2b57f365eebcdd3a2d3562f8d7' },
 ]
 
-const kokoroWorkerPaths = (dir: string, modelFile: string): Record<string, string> => ({
-  model: join(dir, modelFile),
+const kokoroWorkerPaths = (dir: string): Record<string, string> => ({
+  model: join(dir, 'model.onnx'),
   voices: join(dir, 'voices.bin'),
   tokens: join(dir, 'tokens.txt'),
   dataDir: join(dir, 'espeak-ng-data'),
@@ -176,16 +110,12 @@ const kokoroWorkerPaths = (dir: string, modelFile: string): Record<string, strin
   lang: '',
 })
 
-/** 按精度构造 Kokoro 校验清单（主模型文件 + 各自 SHA256；支持文件共用）。 */
-export function kokoroSpec(model: KokoroModel): EngineSpec {
-  const main: ModelFileSpec =
-    model === 'fp32'
-      ? { file: 'model.onnx', revision: '914313412b607d95400bcd12446233fbd1248801', sha256: 'acc4adc175b9d9986106cd20060329673ad5a2e12ef3c557d2d3745b694f8b38' }
-      : { file: 'model.int8.onnx', revision: '155831f1b4ba23b1f5c058be6a61df90cefb2a37', sha256: 'bda15858163726a492d02a9a727bc263551b86ac77f90812c4b30ff41d380e26' }
+export function kokoroSpec(): EngineSpec {
+  const main: ModelFileSpec = { file: 'model.onnx', revision: '914313412b607d95400bcd12446233fbd1248801', sha256: 'acc4adc175b9d9986106cd20060329673ad5a2e12ef3c557d2d3745b694f8b38' }
   return {
     files: [main, ...KOKORO_SHARED_FILES.map((f) => ({ ...f, revision: main.revision }))],
-    workerPaths: (dir) => kokoroWorkerPaths(dir, main.file),
-    defaultVoice: 'zf_xiaobei',
+    workerPaths: kokoroWorkerPaths,
+    defaultVoice: DEFAULT_KOKORO_VOICE,
     toSid: kokoroVoiceToSid,
   }
 }
@@ -193,12 +123,7 @@ export function kokoroSpec(model: KokoroModel): EngineSpec {
 /** I-5：init/synth 的 RPC 超时（上限句 200 字 × RTF 2.2 × 安全系数）。 */
 const CALL_TIMEOUT_MS = 120000
 
-/**
- * 本地 TTS 引擎（TtsEngine 实现，vits / kokoro 共用骨架）。懒加载：首次合成才
- * 校验模型并在子进程创建引擎实例；失败抛错（上层走退避重试）。
- * 子进程崩溃时自动重建（下次合成触发）。kokoro 走原生 addon，无"每 3 句重启"。
- */
-export function createSherpaLocalEngine(options: LocalEngineOptions): TtsEngine {
+export function createSherpaKokoroEngine(options: LocalEngineOptions): TtsEngine {
   const { cacheDir, modelHost, allowCustomHost, broadcast } = options
   /** 当前模型下载进度（ensureModelFile/Tree 以 asr-progress 广播时更新，供设置面板轮询展示）。 */
   let downloadProgress: { file: string; percent: number } | null = null
@@ -211,9 +136,8 @@ export function createSherpaLocalEngine(options: LocalEngineOptions): TtsEngine 
     }
     broadcast(event, payload)
   }
-  const kokoroModel: KokoroModel = options.model ?? 'int8'
-  const spec = options.kind === 'kokoro' ? kokoroSpec(kokoroModel) : VITS_SPEC
-  const repoName = options.kind === 'kokoro' ? kokoroModelDir(kokoroModel) : TTS_MODEL_REPO
+  const spec = kokoroSpec()
+  const repoName = KOKORO_MODEL_DIR_FP32
   const repoDir = join(cacheDir, repoName)
   /** 子进程脚本路径：与 lib/index.js 同目录（构建产物 lib/tts-vits-worker.cjs，CJS 以获得 IPC）。 */
   const workerPath = fileURLToPath(new URL('./tts-vits-worker.cjs', import.meta.url))
@@ -351,36 +275,25 @@ export function createSherpaLocalEngine(options: LocalEngineOptions): TtsEngine 
             if (closed) return // R14：校验窗内 close → 不 fork（见 closed 声明处注释）
             if (!ok) throw new Error('local TTS model download/verify failed: ' + f.file)
           }
-          // 1b) Kokoro：espeak-ng-data 是按目录分发的 ~355 个语音表文件，spec 只列
-          //     phontab 作哨兵；必须整树补全，否则 worker 报 "phonindex does not exist"。
-          // R15（Issue #15 Important-1，第 8 道门）：此处曾**没有** closed 判序——它是
-          // 排在 fork 之前的最后一段等待，窗口（秒级到分钟级）内 close 到达后 IIFE 仍会
-          // 续跑到下面的 `if (!child) fork(...)`，造出携完整模型（int8 109MB / fp32 311MB）
-          // 且无人再 close 的孤儿子进程——正是 R14 声明要根治的同一条泄漏链，只在 Kokoro
-          // 路径未闭环（vits 不进该分支，故既有测试全绿也抓不到）。
-          // 与 :293 同构：先判序再判失败（close 已到达时失败与否已无意义）。
-          if (options.kind === 'kokoro') {
-            const treeOk = await ensureModelTree({
-              repo: repoName,
-              repoDir,
-              subdir: 'espeak-ng-data',
-              primaryHost: modelHost(),
-              allowCustomHost,
-              broadcast: trackedBroadcast,
-              signal: dlAbort.signal,
-              // I-3：本地完整则 0 网络；无清单的旧缓存以哨兵 + 文件数兜底。
-              // 取上游整树文件数（HF API 实测 int8/fp32 均 355）：低于它一律联网补全，半成品树不会被误判完整。
-              sentinel: 'espeak-ng-data/phontab',
-              minFiles: 355,
-            })
-            if (closed) return // R15：整树补全窗内 close → 不 fork（同上）
-            if (!treeOk) throw new Error('local TTS model download failed: espeak-ng-data')
-          }
-          // 2) 子进程：加载模型并合成（同步 CPU 在子进程内，不阻塞主线程；
-          //    kokoro 走原生 addon（稳定无 Abort），vits 走 WASM（子进程主线程实测稳定）。
+          // The Kokoro speech tables are distributed as a directory.
+          const treeOk = await ensureModelTree({
+            repo: repoName,
+            repoDir,
+            subdir: 'espeak-ng-data',
+            primaryHost: modelHost(),
+            allowCustomHost,
+            broadcast: trackedBroadcast,
+            signal: dlAbort.signal,
+            // I-3：本地完整则 0 网络；无清单的旧缓存以哨兵 + 文件数兜底。
+            // 取上游整树文件数（HF API 实测 int8/fp32 均 355）：低于它一律联网补全，半成品树不会被误判完整。
+            sentinel: 'espeak-ng-data/phontab',
+            minFiles: 355,
+          })
+          if (closed) return // R15：整树补全窗内 close → 不 fork（同上）
+          if (!treeOk) throw new Error('local TTS model download failed: espeak-ng-data')
           if (!child) {
             // Kokoro 的原生 addon 在 Electron（官方桌面端宿主）下不可用 → 另用真 Node 起子进程（见 tts-runtime.ts）。
-            const runtime = options.kind === 'kokoro' ? resolveNativeRuntime() : { env: process.env }
+            const runtime = resolveNativeRuntime()
             if (!runtime) throw new NativeRuntimeUnavailableError()
             child = fork(workerPath, [], {
               stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
@@ -404,7 +317,7 @@ export function createSherpaLocalEngine(options: LocalEngineOptions): TtsEngine 
                 const s = line.trim()
                 if (!s) continue
                 if (/Skip unknown phonemes/.test(s)) continue
-                console.error(`[tts-worker:${options.kind}] ${s}`)
+                console.error(`[tts-worker:kokoro] ${s}`)
               }
             })
             child.on('message', (m: WorkerResponse) => {
@@ -433,7 +346,7 @@ export function createSherpaLocalEngine(options: LocalEngineOptions): TtsEngine 
             })
           }
           if (!childInit) {
-            const init = await call({ type: 'init', kind: options.kind, paths: spec.workerPaths(repoDir) })
+            const init = await call({ type: 'init', paths: spec.workerPaths(repoDir) })
             // R15：全 await 点判序普查的第二个发现点。init 是「模型已在子进程内加载」的
             // 同步 CPU 阶段（kokoro 首次可达数秒），close 会落进该 await；放行后若继续
             // 往下走，会在 close 已清空 child/childInit/ready 之后重新置位 childInit
@@ -445,7 +358,7 @@ export function createSherpaLocalEngine(options: LocalEngineOptions): TtsEngine 
             childInit = true
           }
         }
-        broadcast('tts-ready', { engine: options.kind, worker: true })
+        broadcast('tts-ready', { engine: 'kokoro', worker: true })
         } catch (e) {
           engineError = e instanceof Error ? e.message : String(e)
           engineErrorCode = e instanceof NativeRuntimeUnavailableError ? e.code : undefined
@@ -504,7 +417,7 @@ export function createSherpaLocalEngine(options: LocalEngineOptions): TtsEngine 
         return { name: f.file, exists, size }
       })
       return {
-        engine: options.kind,
+        engine: 'kokoro',
         ready: childInit === true,
         loading: engineLoading,
         error: engineError,
@@ -637,14 +550,4 @@ export function createSherpaLocalEngine(options: LocalEngineOptions): TtsEngine 
       void respawnChild(true)
     },
   }
-}
-
-/** 兼容旧导出：VITS 本地引擎。 */
-export function createSherpaVitsEngine(options: Omit<LocalEngineOptions, 'kind'>): TtsEngine {
-  return createSherpaLocalEngine({ ...options, kind: 'vits' })
-}
-
-/** Kokoro 中英本地引擎。 */
-export function createSherpaKokoroEngine(options: Omit<LocalEngineOptions, 'kind'>): TtsEngine {
-  return createSherpaLocalEngine({ ...options, kind: 'kokoro' })
 }

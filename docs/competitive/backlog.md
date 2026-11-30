@@ -56,7 +56,7 @@
 - **zipformer2 热词暴露**（批 1 落地 `9467c81` → 批 7M 砍 `e3423ef`）：asrHotwords / asrHotwordsScore 已砍，仅存档。
 - **SenseVoice 语言显式锁定**（批 2 落地 `3025e1b` → 批 7M 砍 `4532b48`）：recognitionLanguage 已砍，仅存档。
 - **B8 Wispr 100+ 语种入口**（Need-PoC → 批 7M 失效）：依赖 recognitionLanguage 已砍，仅存档。
-- **README 设置表 4 漏列 + 3 个误传字段**（2026-09-15 沉睡能力审计 → 2026-09-14 `ebe55b2` 已修 4 漏列；本轮复核闭合）：4 字段（`autoResume` / `bargeInMode` / `echoGateDb` / `senseVoice`）现已在 `plugin/dsh-voice-mode/README.md:81-116` 设置表内（表 28 行 ≡ schema `index.ts:294-409` 28 键，**双向零差集**）；「误传字段」`heldHint` / `cursorHint` / `recallAuto` **全仓历史对 `src/` / `test/` / 任何 README 均 0 命中**——本仓**从未存在**（仅见于调研文档对上游 fork 与用户消息的记录），删除动作本就无对象。仅存档。
+- **README 设置表 4 漏列 + 3 个误传字段**（2026-09-15 沉睡能力审计 → 2026-09-14 `ebe55b2` 已修 4 漏列；本轮复核闭合）：4 字段（`autoResume` / `bargeInMode` / `echoGateDb` / `senseVoice`）现已在 `plugin/dsh-voice-mode/README.md:81-116` 设置表内（表 28 行 ≡ 当时 schema 的 28 键，**双向零差集**）；「误传字段」`heldHint` / `cursorHint` / `recallAuto` **全仓历史对 `src/` / `test/` / 任何 README 均 0 命中**——本仓**从未存在**（仅见于调研文档对上游 fork 与用户消息的记录），删除动作本就无对象。仅存档。
 
 ---
 
@@ -118,6 +118,6 @@
 - **4 缺口测试已全补**：`zh-60s.wav` fixture（批 7N `b0e45fe`）/ `backchannel-yield` 守卫（批 7N `ee4312b`）/ `yieldMs` wiring E2E（批 7N `58f6d77`）/ `preview-error-classify`（批 7O `cbcdd61`）+ `settings-load` zod strip（批 7O `390f292`）。
 - **Q1**：旧 settings 持久化文件含已砍键时 zod strip 行为——批 7O 已补 `test/settings-load.test.mjs` 自动化断言；生产环境亲跑仍待用户实测。
 - **P3 登记（批 7P，只登记不实现）**：
-  - host 侧 VAD 重放脚本（待真机 fixture；锚点 `src/asr-host.ts:675-683` 与 detect 区块 `src/asr-host.ts:871-872`（`vad.acceptWaveform` → `isSpeech = vad.isDetected()`）——原写 `:613-617`/`:752-764` 已漂移；scripts/analyze-fixture.mjs）。
+  - host 侧 VAD 重放脚本（待真机 fixture；锚点 `src/asr-host.ts:432-435` 与 detect 区块 `src/asr-host.ts:609-614`（`vad.acceptWaveform` → `vad.isDetected()`）——原写 `:613-617`/`:752-764` 已漂移；scripts/analyze-fixture.mjs）。
   - ADR-0006 二级标定（待真机样本；`docs/findings/2026-09-14-fixture-verdict.md` 现仅单设备样本，需更多设备）。
   - fixture-recorder 单测 vs 书面豁免二选一（C；锚点 `src/fixture-recorder.ts`）。

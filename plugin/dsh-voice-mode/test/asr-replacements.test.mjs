@@ -11,6 +11,7 @@
  */
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
+import { stubQwenAsr } from './helpers/qwen-asr.mjs'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -74,23 +75,13 @@ const sherpaStub = join(tmp, 'sherpa-stub.mjs')
 writeFileSync(
   sherpaStub,
   `
-export function createOnlineRecognizer() {
-  return {
-    createStream: () => ({ acceptWaveform: () => {}, clear: () => {}, free: () => {} }),
-    isReady: () => false,
-    decode: () => {},
-    getResult: () => ({ text: globalThis.__heard }),
-    free: () => {},
-    config: { featConfig: { sampleRate: 16000 } },
-  }
-}
 export function createVad() {
   return {
     acceptWaveform: () => {}, isDetected: () => false, isEmpty: () => true,
     front: () => ({ samples: new Float32Array(0), start: 0 }), pop: () => {}, clear: () => {}, free: () => {},
   }
 }
-export default { createOnlineRecognizer, createVad }
+export default { createVad }
 `,
 )
 const modelsStub = join(tmp, 'models-stub.mjs')
@@ -111,7 +102,7 @@ await build({
   format: 'esm',
   platform: 'node',
   alias: { 'sherpa-onnx': sherpaStub },
-  plugins: [{ name: 'stub-models', setup: (b) => b.onResolve({ filter: /\.\.?\/models\.ts$/ }, () => ({ path: modelsStub })) }],
+  plugins: [stubQwenAsr, { name: 'stub-models', setup: (b) => b.onResolve({ filter: /\.\.?\/models\.ts$/ }, () => ({ path: modelsStub })) }],
   logLevel: 'silent',
 })
 const { createAsrRuntime } = await import(pathToFileURL(out).href)
@@ -120,9 +111,8 @@ const makeRuntime = (replaceText) =>
   createAsrRuntime({
     cacheDir: tmp,
     modelHost: () => 'huggingface.co',
-    senseVoice: () => false,
+    retranscribe: () => false,
     silenceMs: () => 1500,
-    senseITN: () => true,
     allowCustomHost: false,
     broadcast: () => {},
     bargeInMode: () => 'auto',
@@ -131,6 +121,7 @@ const makeRuntime = (replaceText) =>
 
 const pcm = () => new Float32Array(1600)
 globalThis.__heard = 'ski男，今天天气怎么样'
+globalThis.qwenTest = { decode: () => globalThis.__heard }
 
 await t('中间结果和定稿都按替换表改写', async () => {
   const rt = makeRuntime(createAsrReplacer([{ from: ['ski男'], to: 'Sakina' }]))

@@ -25,7 +25,7 @@ export type HostErrorCode =
   | 'preview_text'
   | 'preview_auth'
   | 'preview_unknown'
-  | 'sense_degraded'
+  | 'retranscribe_failed'
   | 'internal'
 
 /** 错误码 → 词典键（zh/en 均有对应文案）。 */
@@ -46,7 +46,7 @@ export const ERROR_I18N_KEY: Readonly<Record<HostErrorCode, TKey>> = {
   preview_text: 'previewText',
   preview_auth: 'previewAuth',
   preview_unknown: 'previewCheck',
-  sense_degraded: 'senseDegradedNotice',
+  retranscribe_failed: 'retranscribeFallbackNotice',
   internal: 'errInternal',
 }
 

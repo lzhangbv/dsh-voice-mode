@@ -145,7 +145,7 @@ await build({
 })
 
 // 4) import bundle + stub 状态（通过 globalThis 共享）
-const { createSherpaLocalEngine } = await import(pathToFileURL(ttsOut).href)
+const { createSherpaKokoroEngine } = await import(pathToFileURL(ttsOut).href)
 const __state = globalThis.__dshVmEmtlMock
 
 // ---- WAV 解码工具 ----
@@ -197,7 +197,7 @@ const baseOpts = {
 }
 async function synth(text) {
   __state.synthOrder.length = 0
-  const engine = createSherpaLocalEngine({ ...baseOpts, kind: 'kokoro', model: 'int8' })
+  const engine = createSherpaKokoroEngine({ ...baseOpts })
   return engine.synthesize(text)
 }
 

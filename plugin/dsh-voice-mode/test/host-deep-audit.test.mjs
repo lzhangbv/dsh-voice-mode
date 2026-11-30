@@ -134,7 +134,8 @@ test('I14: 宿主路由行为验证（/toggle 预热竞态与超长 sid、/asr v
       export function createAsrRuntime() {
         return {
           warmup: () => Promise.resolve(),
-          warmupSense: () => globalThis.__audit_warmup ? globalThis.__audit_warmup() : Promise.resolve(),
+          warmupAsr: () => globalThis.__audit_warmup ? globalThis.__audit_warmup() : Promise.resolve(),
+          releaseUnusedQwen: () => {},
           modelStatus: () => ({ asr: { ready: false }, vad: { ready: false }, sense: { enabled: false, ready: false } }),
           reset: () => {},
           markStale: () => {},
@@ -169,7 +170,7 @@ test('I14: 宿主路由行为验证（/toggle 预热竞态与超长 sid、/asr v
     const ttsLocalStub = join(work, 'tts-local.mjs')
     writeFileSync(ttsLocalStub, `
       export const TTS_MODEL_REPO = 'vits'
-      export const kokoroModelDir = (m) => 'kokoro-' + m
+      export const KOKORO_MODEL_DIR_FP32 = 'kokoro-fp32'
       export const createSherpaVitsEngine = () => ({ mime: 'audio/wav', updateVoice() {}, async synthesize() { return Buffer.alloc(0) }, async close() {} })
       export const createSherpaKokoroEngine = () => ({ mime: 'audio/wav', updateVoice() {}, async synthesize() { return Buffer.alloc(0) }, async close() {} })
     `)
@@ -256,7 +257,7 @@ test('I14: 宿主路由行为验证（/toggle 预热竞态与超长 sid、/asr v
         }
       })
 
-    // 1) /toggle：warmupSense 挂起期间被 on=false 取消，warmup 落定不得复活 s1
+    // 1) /toggle：warmupAsr 挂起期间被 on=false 取消，warmup 落定不得复活 s1
     let releaseWarmup
     globalThis.__audit_warmup = () => new Promise((r) => (releaseWarmup = r))
     const enterP = callRoute('/voice-mode/toggle', { body: JSON.stringify({ sessionId: 's1', on: true }) })
@@ -266,7 +267,7 @@ test('I14: 宿主路由行为验证（/toggle 预热竞态与超长 sid、/asr v
     assert.equal(exitR.json.active, null)
     releaseWarmup()
     const enterR = await enterP
-    assert.equal(enterR.json.active, null, '已被 on=false 取消的慢 warmupSense 不得复活 activeVoiceSession')
+    assert.equal(enterR.json.active, null, '已被 on=false 取消的慢 warmupAsr 不得复活 activeVoiceSession')
     assert.equal(enterR.json.stale, true)
     globalThis.__audit_warmup = null
 

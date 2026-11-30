@@ -43,10 +43,10 @@
   2. 找到「语音模式 / Voice Mode」分组（或「Recognition」/「Interaction」分组）
   3. 滚动查看所有 Row
 - **预期**：4 个新 Row 标签都是中文：
-  - 「逆文本归一化」（senseITN；与 `src/strings.ts`（`senseITNLabel: '逆文本归一化'`）+ `src/settings-form.tsx:1344-1345`（历史时点）（`<Row name="senseITN" desc={tr('descSenseITN')}>` 的 checkbox 行）一致）
+  - 「二次识别」（retranscribe；在 `src/strings.ts` 中由 `retranscribeLabel` 定义）
   - 「字幕字号」/「字幕宽度」（captionFontSize / captionMaxWidth）
   - 「短应答让位」（backchannelYield）
-- **失败信号**：Row 标签显示 `senseITN` / `captionFontSize` 等原始 key 而非中文
+- **失败信号**：Row 标签显示 `retranscribe` / `captionFontSize` 等原始 key 而非中文
 - **回退**：检查 `src/strings.ts` 对应键是否存在；缺失则回查 commit `0fe3f90` / `3025e1b` 等是否合入
 - **时间**：1 分钟
 
@@ -147,7 +147,7 @@
   3. 听「这是悄悄话」段音量
 - **预期**：中间段音量明显低于前后（约 0.5 倍）
 - **失败信号**：三段音量相同（whisper 增益未生效）
-- **回退**：检查 `src/emotion.ts` 的 `whisper` 字段 + `src/tts-local.ts:580-583` 的**内联**增益（`if (seg.whisper) { … samples[j] *= 0.5 }`）——**该实现是内联的，没有 `applyGain` 这个函数**（全仓 0 命中），回查时勿按旧名找函数
+- **回退**：检查 `src/emotion.ts` 的 `whisper` 字段 + `src/tts-local.ts:493-500` 的**内联**增益（`if (seg.whisper) { … samples[j] *= 0.5 }`）——**该实现是内联的，没有 `applyGain` 这个函数**（全仓 0 命中），回查时勿按旧名找函数
 - **时间**：1.5 分钟
 
 ### [ ] 4.3 `<laugh>/<sigh>/<emphasis>` 不被读出

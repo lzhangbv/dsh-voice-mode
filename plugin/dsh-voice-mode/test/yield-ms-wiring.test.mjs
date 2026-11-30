@@ -315,19 +315,18 @@ t('bundle 内 setBackchannelHold(Date.now() + cfg.yieldMs ?? 1500) 使用 cfg.yi
 console.log('asr-host runtime smoke test（不破坏 cfg.yieldMs 链路）')
 
 const asrHostMod = await import(pathToFileURL(asrHostBundle).href)
-t('createAsrRuntime 返回对象含 markStale / warmup / modelStatus / dispose（接口完整）', () => {
+t('createAsrRuntime 返回对象含 releaseUnusedQwen / warmupAsr / modelStatus / dispose（接口完整）', () => {
   const rt = asrHostMod.createAsrRuntime({
     cacheDir: tmp,
     modelHost: () => 'huggingface.co',
-    senseVoice: () => false,
+    retranscribe: () => false,
     silenceMs: () => 1500,
-    senseITN: () => true,
     allowCustomHost: false,
     broadcast: () => {},
     bargeInMode: () => 'auto',
   })
-  assert.equal(typeof rt.markStale, 'function')
-  assert.equal(typeof rt.warmup, 'function')
+  assert.equal(typeof rt.releaseUnusedQwen, 'function')
+  assert.equal(typeof rt.warmupAsr, 'function')
   assert.equal(typeof rt.modelStatus, 'function')
   assert.equal(typeof rt.dispose, 'function')
   rt.dispose()

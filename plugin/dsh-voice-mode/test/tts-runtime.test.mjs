@@ -78,7 +78,7 @@ t('Electron 桌面端：优先使用 DeepSeek 用户目录中的独立 Node.js�
 t('Electron 宿主且找不到真 Node：返回 null（调用方抛出可操作的提示）', () => {
   assert.equal(resolveNativeRuntime({ electron: true, env: base, probe: () => null }), null)
   assert.match(NATIVE_RUNTIME_UNAVAILABLE, /Node\.js >= 18/)
-  assert.match(NATIVE_RUNTIME_UNAVAILABLE, /Edge or VITS/)
+  assert.match(NATIVE_RUNTIME_UNAVAILABLE, /switch the read-aloud engine to Edge/)
 })
 t('默认探测器：本测试进程自身是真 Node，可被探测到（走真实 spawnSync）', () => {
   if (process.versions.electron) return // 在 Electron 运行时下 process.execPath 是 Electron 本体，探测会拉起 GUI，跳过
@@ -95,26 +95,13 @@ t('NativeRuntimeUnavailableError：稳定错误码 kokoro_needs_node + 英文机
   assert.equal(e.message, NATIVE_RUNTIME_UNAVAILABLE)
 })
 
-// 跨架构降级隔离：无预编译 sherpa-onnx-node 的平台（如 Windows arm64 / Linux musl）启动子进程时，
-// 纯 WASM 的本地 vits 必须正常初始化与合成，且 kokoro 按需加载失败回传结构化错误而非启动即崩溃。
+// A missing native addon must return a useful error through IPC.
 {
   const here = fileURLToPath(new URL('.', import.meta.url))
   const tmp = mkdtempSync(join(tmpdir(), 'dsh-tts-worker-lazy-'))
   try {
-    const wasmStub = join(tmp, 'sherpa-wasm-stub.cjs')
     const brokenNativeStub = join(tmp, 'sherpa-native-missing.cjs')
     const workerOut = join(tmp, 'tts-vits-worker.cjs')
-    writeFileSync(
-      wasmStub,
-      `module.exports = {
-        createOfflineTts() {
-          return {
-            generate() { return { samples: new Float32Array([0.1, -0.1]), sampleRate: 24000 } },
-            free() {},
-          }
-        },
-      }`,
-    )
     writeFileSync(brokenNativeStub, `const err = new Error("Cannot find module 'sherpa-onnx-linux-musl'"); err.code = 'MODULE_NOT_FOUND'; throw err;`)
     await build({
       entryPoints: [join(here, '..', 'src', 'tts-vits-worker.ts')],
@@ -126,7 +113,6 @@ t('NativeRuntimeUnavailableError：稳定错误码 kokoro_needs_node + 英文机
         {
           name: 'stub-sherpa',
           setup(b) {
-            b.onResolve({ filter: /^sherpa-onnx$/ }, () => ({ path: wasmStub }))
             b.onResolve({ filter: /^sherpa-onnx-node$/ }, () => ({ path: brokenNativeStub }))
           },
         },
@@ -147,18 +133,12 @@ t('NativeRuntimeUnavailableError：稳定错误码 kokoro_needs_node + 英文机
         child.send(msg)
       })
     try {
-      const initVits = await rpc({ id: 1, type: 'init', kind: 'vits', paths: { model: 'm', lexicon: 'l', tokens: 't', date: 'd', phone: 'p', number: 'n' } })
-      assert.equal(initVits.ok, true, '缺少 sherpa-onnx-node 时纯 WASM vits 初始化必须成功')
-      const synthVits = await rpc({ id: 2, type: 'synth', text: '跨平台兼容性测试', sid: 0, speed: 1 })
-      assert.equal(synthVits.ok, true, '缺少 sherpa-onnx-node 时纯 WASM vits 合成必须成功')
-      assert.equal(synthVits.sampleRate, 24000)
-
       const initKokoro = await rpc({ id: 3, type: 'init', kind: 'kokoro', paths: { model: 'm', voices: 'v', tokens: 't', dataDir: 'd', lexicon: 'l' } })
       assert.equal(initKokoro.ok, false, '缺少 sherpa-onnx-node 时 kokoro 应通过 IPC 返回 ok:false 而非退出崩溃')
       assert.match(String(initKokoro.error), /sherpa-onnx/)
       await rpc({ id: 4, type: 'close' })
       n++
-      console.log('  ✓ 缺少 sherpa-onnx-node 原生包时：vits 纯 WASM 正常合成，kokoro 结构化回传错误不崩溃')
+      console.log('  ✓ 缺少 sherpa-onnx-node 原生包时：Kokoro 通过 IPC 返回可诊断的错误')
     } finally {
       child.kill()
     }

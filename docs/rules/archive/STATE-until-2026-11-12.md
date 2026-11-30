@@ -12,7 +12,7 @@
 
 - **来源与依据**：`docs/findings/2026-11-02-voice-engines-first-principles.md`（第一性原理复核 + 自身结论的对抗性审计 §11）。用户 2026-11-03 拍板采纳推荐序：先测量 → 端点/断句层 → 固定等待窗 → 引擎接口；自动回退本身等基线数据，先只做接口侧必要修正。
 - **成功标准**：能用同一套真机数据回答「慢在识别、在定稿、在模型、在朗读」；任何引擎改动都必须有该数据支撑，且不回归不丢句/不误发。
-- **已证伪的预设（勿再复用）**：① 首音瓶颈不是 TTS 模型而是固定等待（toggle：VAD 1500ms + 确认窗 200–800ms + 发送窗 1200ms；hold 无发送窗）；② 定稿延迟是**策略**问题——`asr-host.ts` 的 `await senseP` 让关键路径等 SenseVoice（上限 20s），zipformer 文本仅在 SenseVoice 为空时使用；③ 「本地 RTF>1 不可回退」是**机器相关**结论（本机 4 核 2 线程热态 RTF 1.49–1.88，worker 注释里的 0.55 是 4 线程前提）；④ 自动回退缺失败率数据（仓库有埋点无聚合）；⑤ 端点/断句层（`CONJUNCTION_TAIL` 仅 17 词，中文高频犹豫标记未覆盖 → 早切 → 丢句/错命令）此前被整层漏看。
+- **已证伪的预设（勿再复用）**：① 首音瓶颈不是 TTS 模型而是固定等待（toggle：VAD 1500ms + 确认窗 200–800ms + 发送窗 1200ms；hold 无发送窗）；② 定稿延迟是**策略**问题——当时的 `await senseP` 让关键路径等 SenseVoice（上限 20s），zipformer 文本仅在 SenseVoice 为空时使用；③ 「本地 RTF>1 不可回退」是**机器相关**结论（本机 4 核 2 线程热态 RTF 1.49–1.88，worker 注释里的 0.55 是 4 线程前提）；④ 自动回退缺失败率数据（仓库有埋点无聚合）；⑤ 端点/断句层（`CONJUNCTION_TAIL` 仅 17 词，中文高频犹豫标记未覆盖 → 早切 → 丢句/错命令）此前被整层漏看。
 - **已完成原子单元（单元 1：埋点链补 `final-ready` 边界）**：采集引擎新阶段 `final-ready`（定稿文本可用时刻）+ 轮次计数器丢弃旧轮迟到事件；客户端链序插入（submitted 与 first-llm-token 之间）；词典增 `telFinalReady` 中英键，并把 `telSubmitted` 中文标签由「定稿」改为「提交」（原标签与新边界同名会误读）。新增埋点回归测试（6 项：4 行为级 + 2 合同级接线锁），已登记进测试链。
 - **本单元验证**：变异先红后绿实测——(A) 不发 final-ready → 序列断言红；(B) 去轮次守卫 → 跨轮用例红（实测 2 个 final-ready）；还原后逐字一致。双 typecheck（host + client）0 错；重建浏览器与宿主产物；全量测试退出码 0，987 项通过（基线 981 + 新增 6），74 → 75 个测试文件。
 - **唯一下一步**：用户真机测量——`localStorage.setItem('dsh-voice-mode.telemetry','1')` 后刷新，按当前模式（hold）说 3–5 句真实开发指令，把状态条逐段耗时（说完/端点/提交/定稿就绪/首Token/首句/首chunk/首音）贴回；据此决定「定稿策略（自动按段长选准确/快速）」与「端点层扩表」两项工作谁先、阈值取多少。
@@ -108,7 +108,7 @@
 
 - **Phase 1 D0-2 真机落地**：本轮已完成 2/3（README 笔误 + normalizeWake）
   - 候选：状态条计时器（<0.5 天纯前端 setInterval）或 P0 system prompt 4 层模板落地（1 天，需 host `inject` 扩 `systemPrompt`，peer 已实测可达）
-- **Phase 3（Day 3-7）**：P0 SenseVoice 锁语种（schema `index.ts` 锚点需重定（原值 `:224-227`，已漂移））+ P0 hotwords（`AsrRuntimeOptions` 补 getter + `decodingMethod` 切 `modified_beam_search`）
+- **Phase 3（Day 3-7）**：P0 SenseVoice 锁语种（当时 schema 位于 224–227 行）+ P0 hotwords（`AsrRuntimeOptions` 补 getter + `decodingMethod` 切 `modified_beam_search`）
 - **Phase 4（Day 7-14）**：P1 CardForm draft/validate（150 行）+ P1 MCP `voice_*` 工具（需 host `inject` 实证）
 - **Phase 5（Day 14-30）**：A1 标签 DSL（需先拍 ADR-0007）+ B6 Interactive mode / B9 Read AI 复述 / B3 APM3 PoC
 - **必须先决的 ADR**：ADR-0003（client-side VAD）+ ADR-0007（emotion-tag）+ ADR-0008（让位语义 + 4 层 system prompt，第 6 轮已备齐草稿要素）

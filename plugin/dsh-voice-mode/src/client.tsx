@@ -48,7 +48,7 @@ import { resolvePresetVoice } from './voice-resolution.ts'
 import { setRuntimeBoot } from './runtime-boot.ts'
 import { MAX_PLAYBACK_SENTENCES, type PlaybackPosition } from './speech-playback.ts'
 import { activeLocale, bindLocale, t, useLang, type TKey } from './i18n.ts'
-import { AUTO_SEND_DELAY, DEFAULT_SILENCE_MS } from './voice-defaults.ts'
+import { AUTO_SEND_DELAY, DEFAULT_SILENCE_MS, DEFAULT_ASR_MODEL, DEFAULT_RETRANSCRIBE, isAsrModel, type AsrModel } from './voice-defaults.ts'
 
 /**
  * 打断根治阶段二：isSpeech 连续 true 计数（模块级；全局单活架构下 createVoiceBus
@@ -213,8 +213,7 @@ interface PlayFrame {
  * first-tts-chunk 为首帧音频到达；first-audio-played 为真实起播。全部取浏览器端
  * 接收/发生时刻（localhost 同机同钟，段间差值即端到端耗时）。
  *
- * final-ready（2026-11-03 补）：submitted→final-ready 即**宿主定稿耗时**（zipformer
- * 尾垫 + SenseVoice 整段重译）。此前该耗时与 LLM 首 token 被并进同一区间，量不出
+ * final-ready（2026-11-03 补）：submitted→final-ready 即**宿主定稿耗时**（流式收尾和可选的整段复识）。此前该耗时与 LLM 首 token 被并进同一区间，量不出
  * 「慢在识别还是慢在模型」。
  */
 export type TelemetryStage =
@@ -1106,8 +1105,8 @@ function createVoiceBus(basePath: string = BASE_PATH, ctx?: any): VoiceBus {
     llmCorrect: false,
     yieldMs: 1500,
     // 批 B：5 ASR 字段默认值，与 src/index.ts VOICE_SETTINGS_DEFAULTS 对齐（plan §12 批 B 周全修复）。
-    senseITN: true,
-    senseVoice: true,
+    asrModel: DEFAULT_ASR_MODEL,
+    retranscribe: DEFAULT_RETRANSCRIBE,
   }
   /** Issue #15 批 7：notice 的 5s 自动清除计时器（bus 级 setNotice 用；autoResume 引导
    *  提示仍用组件级自持计时器——两条路径的清除互不冲撞（双向 === hint 守卫，审查 M2 推证）。 */
@@ -1624,14 +1623,12 @@ function createVoiceBus(basePath: string = BASE_PATH, ctx?: any): VoiceBus {
         notify()
       }
     })
-    // A1 审计 Minor：SenseVoice 这类定稿模型失败后宿主会静默降级到 FunASR（识别质量变化但无解释）。
-    // 宿主下发 asr-notice（瞬态），这里转成 5s 自动清除的提示。
+    // 同模型复识失败时提示采用了流式定稿。
     source.addEventListener('asr-notice', (e: MessageEvent<string>) => {
       try {
-        const p = JSON.parse(e.data) as { code?: string }
-        if (!activeSessionId) return
-        if (p.code === 'sense_degraded') {
-          busApi.setNotice(t('senseDegradedNotice'))
+        const p = JSON.parse(e.data) as { code?: string; sessionId?: string }
+        if (activeSessionId && p.sessionId === activeSessionId && p.code === 'retranscribe_failed') {
+          busApi.setNotice(t('retranscribeFallbackNotice'))
         }
       } catch {
         // ignore malformed frame
@@ -2210,9 +2207,9 @@ interface VoiceBootConfig {
   /** 批 G 任务 3：让位窗口时长（ms，500-3000，默认 1500）。onBackchannel 命中后 TTS 丢帧持续时间。 */
   yieldMs: number
   /** 批 B：ITN（逆文本规范化：口语数字 → 书面数字；默认 true）。 */
-  senseITN: boolean
-  /** 批 B：SenseVoice 引擎开关（默认 true = 启用 SenseVoice 模型，否则回退 FunASR）。 */
-  senseVoice: boolean
+  asrModel: AsrModel
+  /** 可选同模型二次识别，默认关闭。 */
+  retranscribe: boolean
   /** P1-2：当前朗读引擎（入口探针判「是否云引擎」用；避免依赖设置卡快照，见 T5 审计 B①）。 */
   ttsEngine?: TtsEngineKind
   /** E1：当前在线预设 id（探针取预设音色用）。 */
@@ -2600,9 +2597,8 @@ export function MicButton({
       bargeInSalvage: true,
       llmCorrect: false,
       yieldMs: 1500,
-      // 批 B：5 ASR 字段默认值，与 src/index.ts VOICE_SETTINGS_DEFAULTS 对齐（plan §12 批 B 周全修复）。
-      senseITN: true,
-      senseVoice: true,
+      asrModel: DEFAULT_ASR_MODEL,
+      retranscribe: DEFAULT_RETRANSCRIBE,
     }
 
   const hiddenPausesVoice = (): boolean =>
@@ -2670,10 +2666,9 @@ export function MicButton({
         llmCorrect: c.llmCorrect === true,
         // 批 G 任务 3：让位窗口时长（500-3000ms）；类型校验严格 + 默认值兜底。
         yieldMs: typeof c.yieldMs === 'number' && c.yieldMs >= 500 && c.yieldMs <= 3000 ? c.yieldMs : 1500,
-        // 批 B：5 ASR 字段透传（host /config handler 在 c2120d9 已透传 4 字段，本批补 senseVoice + 客户端白名单对齐）。
         // 类型校验严格 + 默认值兜底，与 src/index.ts VOICE_SETTINGS_DEFAULTS 对齐（plan §12 批 B 周全修复）。
-        senseITN: c.senseITN === false ? false : true,
-        senseVoice: c.senseVoice === false ? false : true,
+        asrModel: isAsrModel(c.asrModel) ? c.asrModel : DEFAULT_ASR_MODEL,
+        retranscribe: c.retranscribe === true,
         // P1-2：引擎/预设透传（探针用；不改既有行为，缺省 undefined 时探针退回设置快照）。
         ttsEngine: c.ttsEngine,
         openaiPreset: typeof c.openaiPreset === 'string' ? c.openaiPreset : '',
@@ -3167,7 +3162,7 @@ export function MicButton({
       const silenceMs = cfg.silenceMs
       const interruptLevel = cfg.interruptLevel
       const confirmFrames = INT_CONFIRM_FRAMES[interruptLevel] ?? 2
-      // P1-2 入口探针：云引擎（edge/openai/mimo）在进入成功后试合成一次，不阻塞进入
+      // P1-2 入口探针：云引擎（edge/openai）在进入成功后试合成一次，不阻塞进入
       // （fire-and-forget + 纪元守卫，迟到结果不误报）。
       // A2 修复：① readAloud=off 不打扰；② 单次失败用 ttsProbeFail（不谎称“连续失败”）。
       // Spec 修复 #7：整句合成有成本、且与试听/自测共用 20 次/分桶 → 每会话 10 分钟最多探一次。
@@ -4962,7 +4957,7 @@ export function VoiceStatusBar({ bus, sessionId }: StatusBarProps): React.ReactE
       `dsh-voice-mode build=${BUILD_TAG}`,
       `state=${b.ui.state}${b.ui.error ? ' error=' + b.ui.error : ''}${b.ui.sseDown ? ' sse=down' : ''}`,
       boot
-        ? `settings silenceMs=${boot.silenceMs} senseVoice=${boot.senseVoice} llmCorrect=${boot.llmCorrect} bargeInSalvage=${boot.bargeInSalvage} mode=${boot.mode} wakeWord=${boot.wakeWord ? 'set' : 'none'}`
+        ? `settings silenceMs=${boot.silenceMs} retranscribe=${boot.retranscribe} llmCorrect=${boot.llmCorrect} bargeInSalvage=${boot.bargeInSalvage} mode=${boot.mode} wakeWord=${boot.wakeWord ? 'set' : 'none'}`
         : 'settings=unavailable',
       // telemetry 存的是各阶段绝对时刻（Date.now()）——输出**相邻阶段差值**（与状态条同算法），
       // 不把绝对 epoch 当「ms 耗时」输出（审查 M1）。
@@ -4977,7 +4972,7 @@ export function VoiceStatusBar({ bus, sessionId }: StatusBarProps): React.ReactE
     }
   }
 
-  // Issue #15 批 4：定稿耗时（transcribing 持续秒数）——SenseVoice 定稿在 CPU 上慢时
+  // Issue #15 批 4：定稿耗时（transcribing 持续秒数）——完整音频复识较慢时
   // 让用户看到「仍在工作」，避免以为卡死（问题④用户感知面）。<2s 不显示（快定稿
   // 无意义，防闪烁）。**hook 必须在早退之前**（审查 B2：dock 槽位常驻、isActive 随
   // 激活/退出翻转，早退后加 hook = Rules of Hooks 违反，进/出语音模式即崩）。

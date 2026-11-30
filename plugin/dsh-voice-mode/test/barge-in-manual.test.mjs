@@ -10,17 +10,14 @@
  *  5) auto 模式：manualPressed=true/false/缺省 一律入流（原行为不变）
  *  6) bargeInMode getter 实时切换：auto → manual 立刻生效
  *
- * 实现策略：esbuild 真编译 asr-host.ts，externalize + 桩化两处会触发网络/IO 的边界——
- *   - 'sherpa-onnx' → 内置桩（createOnlineRecognizer/createVad 返回 stub），
- *     保证 getRecognizer 不依赖 200MB+ 真模型也能走通到「创建并保留引用」这一步。
- *   - './models.ts' → 桩 ensureModelFile 恒返回 true（跳过 SHA256 校验与下载）。
- * 这样可观测到 runtime 句柄本身，验证 manual 守卫行为。
+ * 真编译 asr-host.ts，桩化本地 ASR、VAD 和下载，验证创建识别流的条件。
  *
  * 不变量 I2 保护：auto 模式行为完全不变（与批 7N 之前的 auto 表现一致），守卫只对
  * manual 模式生效。每个 case 在 finally 内 dispose runtime，避免 setInterval 句柄常驻。
  */
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
+import { stubQwenAsr } from './helpers/qwen-asr.mjs'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -29,28 +26,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const here = fileURLToPath(new URL('.', import.meta.url))
 const tmp = mkdtempSync(join(tmpdir(), 'dsh-vm-barge-manual-'))
 
-// --- sherpa-onnx 桩：和 asr-host-rebuild.test.mjs 同款。
+// Silero VAD 桩。
 const sherpaStub = join(tmp, 'sherpa-stub.mjs')
 writeFileSync(
   sherpaStub,
   `
-export function createOnlineRecognizer() {
-  return {
-    createStream: () => {
-      globalThis.__sherpaStreamCreateCalls = (globalThis.__sherpaStreamCreateCalls || 0) + 1
-      return {
-        acceptWaveform: () => {},
-        clear: () => {},
-        free: () => {},
-      }
-    },
-    isReady: () => false,
-    decode: () => {},
-    getResult: () => ({ text: '' }),
-    free: () => {},
-    config: { featConfig: { sampleRate: 16000 } },
-  }
-}
 export function createVad() {
   return {
     acceptWaveform: () => {},
@@ -62,7 +42,7 @@ export function createVad() {
     free: () => {},
   }
 }
-export default { createOnlineRecognizer, createVad }
+export default { createVad }
 `,
 )
 
@@ -88,6 +68,7 @@ await build({
   platform: 'node',
   alias: { 'sherpa-onnx': sherpaStub },
   plugins: [
+    stubQwenAsr,
     {
       name: 'stub-models',
       setup(build) {
@@ -102,6 +83,8 @@ await build({
 
 const { createAsrRuntime } = await import(pathToFileURL(out).href)
 
+globalThis.qwenTest = { createStream() { globalThis.qwenStreams++; return {} } }
+
 let passed = 0
 const t = async (name, fn) => {
   await fn()
@@ -110,13 +93,12 @@ const t = async (name, fn) => {
 }
 
 const freshRuntime = (bargeMode) => {
-  globalThis.__sherpaStreamCreateCalls = 0
+  globalThis.qwenStreams = 0
   return createAsrRuntime({
     cacheDir: tmp,
     modelHost: () => 'huggingface.co',
-    senseVoice: () => false,
+    retranscribe: () => false,
     silenceMs: () => 1500,
-    senseITN: () => true,
     allowCustomHost: false,
     broadcast: () => {},
     bargeInMode: () => bargeMode,
@@ -144,7 +126,7 @@ await t('manual + manualPressed=false → feed 直接返回 { text: "" }，未�
   try {
     const out = await asr.feed('s2', samples, false, 0, 0, false)
     assert.deepEqual(out, { text: '' })
-    assert.equal(globalThis.__sherpaStreamCreateCalls, 0)
+    assert.equal(globalThis.qwenStreams, 0)
   } finally {
     asr.dispose()
   }
@@ -155,7 +137,7 @@ await t('manual + manualPressed 缺省 → 同 false（保守拒收）', async (
   try {
     const out = await asr.feed('s3', samples, false)
     assert.deepEqual(out, { text: '' })
-    assert.equal(globalThis.__sherpaStreamCreateCalls, 0)
+    assert.equal(globalThis.qwenStreams, 0)
   } finally {
     asr.dispose()
   }
@@ -166,7 +148,7 @@ await t('manual + final=true + manualPressed=false → 仍 early return', async 
   try {
     const out = await asr.feed('s4', samples, true, 0, 0, false)
     assert.deepEqual(out, { text: '' })
-    assert.equal(globalThis.__sherpaStreamCreateCalls, 0)
+    assert.equal(globalThis.qwenStreams, 0)
   } finally {
     asr.dispose()
   }
@@ -179,7 +161,7 @@ await t('auto + manualPressed=true → feed 入流', async () => {
   try {
     const out = await asr.feed('s5', samples, false, 0, 0, true)
     assert.equal(out.loading, undefined)
-    assert.ok(globalThis.__sherpaStreamCreateCalls > 0, 'auto 必须真的建识别流（counter>0）——否则 manual 守卫被误扩大至 auto')
+    assert.ok(globalThis.qwenStreams > 0, 'auto 必须真的建识别流（counter>0）——否则 manual 守卫被误扩大至 auto')
   } finally {
     asr.dispose()
   }
@@ -190,7 +172,7 @@ await t('auto + manualPressed=false → feed 仍入流', async () => {
   try {
     const out = await asr.feed('s6', samples, false, 0, 0, false)
     assert.equal(out.loading, undefined)
-    assert.ok(globalThis.__sherpaStreamCreateCalls > 0, 'auto 不按 manualPressed 拒收（counter>0 证入流）')
+    assert.ok(globalThis.qwenStreams > 0, 'auto 不按 manualPressed 拒收（counter>0 证入流）')
   } finally {
     asr.dispose()
   }
@@ -201,7 +183,7 @@ await t('auto + manualPressed 缺省 → feed 仍入流', async () => {
   try {
     const out = await asr.feed('s7', samples, false)
     assert.equal(out.loading, undefined)
-    assert.ok(globalThis.__sherpaStreamCreateCalls > 0, 'auto 缺省 manualPressed 也入流（counter>0 证入流）')
+    assert.ok(globalThis.qwenStreams > 0, 'auto 缺省 manualPressed 也入流（counter>0 证入流）')
   } finally {
     asr.dispose()
   }
@@ -214,18 +196,17 @@ await t('bargeInMode getter 实时切换：auto → manual', async () => {
   const asr = createAsrRuntime({
     cacheDir: tmp,
     modelHost: () => 'huggingface.co',
-    senseVoice: () => false,
+    retranscribe: () => false,
     silenceMs: () => 1500,
-    senseITN: () => true,
     allowCustomHost: false,
     broadcast: () => {},
     bargeInMode: () => mode,
   })
   try {
-    const c0 = globalThis.__sherpaStreamCreateCalls
+    const c0 = globalThis.qwenStreams
     const before = await asr.feed('s8a', samples, false, 0, 0, false)
     assert.equal(before.loading, undefined)
-    assert.ok(globalThis.__sherpaStreamCreateCalls > c0, '切换前 auto 必须真的入流（counter 递增）')
+    assert.ok(globalThis.qwenStreams > c0, '切换前 auto 必须真的入流（counter 递增）')
     mode = 'manual'
     const after = await asr.feed('s8b', samples, false, 0, 0, false)
     assert.deepEqual(after, { text: '' })

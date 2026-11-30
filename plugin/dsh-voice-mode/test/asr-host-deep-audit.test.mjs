@@ -1,7 +1,6 @@
 /**
- * 2026-11-20 深挖审计 Batch 2（ASR Host + 模型下载 + SenseVoice Worker + 纠错 + 提示词）行为级回归测试：
+ * 2026-11-20 深挖审计 Batch 2（ASR Host + 模型下载 + 纠错 + 提示词）行为级回归测试：
  *  - B3：decode 让出窗口内并发 reset/dispose/双 final 无 WASM double-free 与 free 后调用；
- *  - B4：sense-worker create ok:false 显式 reject 并带出 msg.error；
  *  - I5：连词结尾 pendingEndpoint（confirmMs=800）在 250ms 静音包不得被 CONFIRM_MIN_MS 短路提前切段；
  *  - I6：ensureModelTree 嵌套路径保留 `/`（不编成 %2F）、非 200 取消 body、signal 中止列举；
  *  - I7/Minor：pcmToSamples 非对齐 byteOffset 不抛错且不原地改调用方 Buffer；handleAsrRequest 畸形 URL 回 400；
@@ -15,8 +14,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
+import { stubQwenAsr } from './helpers/qwen-asr.mjs'
 import { pcmToSamples, handleAsrRequest } from '../src/asr-host.ts'
-import { createSenseWorkerClient } from '../src/sense-worker.ts'
 import { ensureModelTree } from '../src/models.ts'
 import { normalizePromptLang } from '../src/prompts.ts'
 import { correctText } from '../src/llm-correct.ts'
@@ -33,37 +32,6 @@ const asrHostOut = join(tmp, 'asr-host.mjs')
 writeFileSync(
   sherpaStub,
   `export default {
-    createOnlineRecognizer() {
-      return {
-        config: { featConfig: { sampleRate: 16000 } },
-        createStream() {
-          const s = {
-            left: 0, freed: false, frees: 0, postFreeCalls: 0,
-            acceptWaveform() {
-              if (this.freed) this.postFreeCalls++
-              this.left = globalThis.__auditMock.framesPerFeed
-            },
-            clear() {},
-            free() { this.frees++; this.freed = true },
-          }
-          globalThis.__auditMock.streams.push(s)
-          return s
-        },
-        isReady(s) {
-          if (s.freed) { s.postFreeCalls++; return false }
-          return s.left > 0
-        },
-        decode(s) {
-          if (s.freed) s.postFreeCalls++
-          s.left = Math.max(0, s.left - 1)
-        },
-        getResult(s) {
-          if (s.freed) s.postFreeCalls++
-          return { text: globalThis.__auditMock.text }
-        },
-        free() {},
-      }
-    },
     createVad() {
       const q = []
       let detected = false
@@ -98,27 +66,39 @@ await build({
   format: 'esm',
   platform: 'node',
   alias: { 'sherpa-onnx': sherpaStub },
-  plugins: [{ name: 'stub-models', setup: (b) => b.onResolve({ filter: /\.\.?\/models\.ts$/ }, () => ({ path: modelsStub })) }],
+  plugins: [stubQwenAsr, { name: 'stub-models', setup: (b) => b.onResolve({ filter: /\.\.?\/models\.ts$/ }, () => ({ path: modelsStub })) }],
   logLevel: 'silent',
 })
 const { createAsrRuntime } = await import(pathToFileURL(asrHostOut).href)
 
 const mockState = {
-  framesPerFeed: 0,
+  yieldDecode: false,
   text: '',
   vadEmitsOnce: false,
   vadSpokenSamples: 16000 * 3,
   streams: [],
 }
 globalThis.__auditMock = mockState
+globalThis.qwenTest = {
+  createStream() {
+    const stream = { frees: 0, postFreeCalls: 0 }
+    mockState.streams.push(stream)
+    return stream
+  },
+  async decode(stream) {
+    if (stream.frees) stream.postFreeCalls++
+    if (mockState.yieldDecode) await new Promise(setImmediate)
+    return mockState.text
+  },
+  freeStream(stream) { stream.frees++ },
+}
 
 test('Transcript speech confirmation is segment-local and survives final retries', async () => {
   const runtime = createAsrRuntime({
     cacheDir: tmp,
     modelHost: () => '',
     allowCustomModelHost: false,
-    senseVoice: () => false,
-    senseITN: () => true,
+    retranscribe: () => false,
     silenceMs: () => 1000,
     bargeInMode: () => 'auto',
     broadcast: () => {},
@@ -162,14 +142,13 @@ test('Transcript speech confirmation is segment-local and survives final retries
 
 test('B3: decode 让出期间并发 reset 与双 final → stream.free 仅调一次且零 UAF', async () => {
   mockState.streams = []
-  mockState.framesPerFeed = 24 // 跨越 3 次 DECODE_YIELD_EVERY(8)
+  mockState.yieldDecode = true
   mockState.text = '并发测试'
   const rt = createAsrRuntime({
     cacheDir: tmp,
     modelHost: () => '',
     allowCustomHost: false,
-    senseVoice: () => false,
-    senseITN: () => true,
+    retranscribe: () => false,
     silenceMs: () => 1500,
     bargeInMode: () => 'auto',
     broadcast: () => {},
@@ -182,7 +161,7 @@ test('B3: decode 让出期间并发 reset 与双 final → stream.free 仅调一
     assert.ok(mockState.streams.length >= 1)
     for (const s of mockState.streams) {
       assert.equal(s.frees, 1, 'stream.free 必须幂等只调一次')
-      assert.equal(s.postFreeCalls, 0, 'stream.free 之后不得再调 decode/getResult（WASM UAF）')
+      assert.equal(s.postFreeCalls, 0, 'stream.free 之后不得再调 decode/getResult')
     }
 
     // 2) 同 epoch 并发双 final 串行化，零 double-free
@@ -215,8 +194,7 @@ test('I5: 连词结尾 pendingEndpoint(800ms) 在 250ms 静音包不被短路提
     cacheDir: tmp,
     modelHost: () => '',
     allowCustomHost: false,
-    senseVoice: () => false,
-    senseITN: () => true,
+    retranscribe: () => false,
     silenceMs: () => 1500,
     bargeInMode: () => 'auto',
     broadcast: () => {},
@@ -250,8 +228,7 @@ test('Minor: feed partial 仍改写显示文本但不膨胀 onHit 计数，仅 f
     cacheDir: tmp,
     modelHost: () => '',
     allowCustomHost: false,
-    senseVoice: () => false,
-    senseITN: () => true,
+    retranscribe: () => false,
     silenceMs: () => 1500,
     bargeInMode: () => 'auto',
     broadcast: () => {},
@@ -269,19 +246,6 @@ test('Minor: feed partial 仍改写显示文本但不膨胀 onHit 计数，仅 f
   } finally {
     rt.dispose()
   }
-})
-
-test('B4: sense-worker create 返回 ok:false 时 reject 并保留错误原因', async () => {
-  const handlers = {}
-  const w = {
-    postMessage(msg) {
-      queueMicrotask(() => handlers.message?.({ id: msg.id, ok: false, error: 'onnx init boom' }))
-    },
-    on(ev, fn) { handlers[ev] = fn },
-    async terminate() { return 0 },
-  }
-  const c = createSenseWorkerClient(w)
-  await assert.rejects(c.request('create'), /onnx init boom/)
 })
 
 test('I6: ensureModelTree 嵌套路径保留 `/`（不编成 %2F）、非 200 取消 body、signal 可中止列举', async () => {

@@ -118,13 +118,10 @@ globalThis.fetch = async (url, init) => {
 let passed = 0
 const t = async (name, fn) => { await fn(); passed++; console.log(`  ✓ ${name}`) }
 
-await t('Kokoro 两种精度均固定与摘要匹配的不可变模型版本', () => {
-  assert.equal(kokoroSpec('int8').files[0].revision, '155831f1b4ba23b1f5c058be6a61df90cefb2a37')
-  assert.equal(kokoroSpec('fp32').files[0].revision, '914313412b607d95400bcd12446233fbd1248801')
-  for (const model of ['int8', 'fp32']) {
-    const files = kokoroSpec(model).files
-    assert.ok(files.every((f) => f.revision === files[0].revision), '模型与支持文件必须来自同一已核验版本')
-  }
+await t('Kokoro FP32 及其配套文件使用固定版本', () => {
+  const files = kokoroSpec().files
+  assert.equal(files[0].revision, '914313412b607d95400bcd12446233fbd1248801')
+  assert.ok(files.every((f) => f.revision === files[0].revision))
 })
 
 await t('sha256OfFile：正确计算文件内容哈希', async () => {

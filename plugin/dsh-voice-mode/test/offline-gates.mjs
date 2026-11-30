@@ -6,11 +6,12 @@
  * 运行：node test/offline-gates.mjs [--write-doc]
  * 需要本机已缓存模型（~/.cache/dsh-voice-mode/models）。
  */
-import { readFileSync, writeFileSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdtempSync, rmSync, symlinkSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { createRequire } from 'node:module'
+import { DEFAULT_ASR_MODEL } from '../src/voice-defaults.ts'
+import { resampleLinear } from '../src/resample.ts'
 import { build } from 'esbuild'
 
 const here = fileURLToPath(new URL('.', import.meta.url))
@@ -36,17 +37,18 @@ function charEditDistance(a, b) {
 }
 
 async function buildHarness(workDir) {
+  mkdirSync(join(workDir, 'lib'))
   // 在隔离临时目录内链接 node_modules 与 worker 产物，避免污染仓库 lib/ 目录。
   symlinkSync(join(pluginRoot, 'node_modules'), join(workDir, 'node_modules'), 'dir')
-  symlinkSync(join(pluginRoot, 'lib', 'sense-worker.mjs'), join(workDir, 'sense-worker.mjs'))
-  symlinkSync(join(pluginRoot, 'lib', 'tts-vits-worker.cjs'), join(workDir, 'tts-vits-worker.cjs'))
-  const harnessPath = join(workDir, 'offline-harness.mjs')
+  symlinkSync(join(pluginRoot, 'scripts'), join(workDir, 'scripts'), 'dir')
+  symlinkSync(join(pluginRoot, 'lib', 'tts-vits-worker.cjs'), join(workDir, 'lib', 'tts-vits-worker.cjs'))
+  const harnessPath = join(workDir, 'lib', 'offline-harness.mjs')
   const entry = join(workDir, 'offline-entry.ts')
   writeFileSync(
     entry,
     [
       `export { createAsrRuntime } from ${JSON.stringify(join(pluginRoot, 'src', 'asr-host.ts'))}`,
-      `export { createSherpaVitsEngine, pcmToWav } from ${JSON.stringify(join(pluginRoot, 'src', 'tts-local.ts'))}`,
+      `export { createSherpaKokoroEngine } from ${JSON.stringify(join(pluginRoot, 'src', 'tts-local.ts'))}`,
     ].join('\n'),
   )
   await build({
@@ -61,22 +63,6 @@ async function buildHarness(workDir) {
     logLevel: 'silent',
   })
   return harnessPath
-}
-
-/**
- * 探测 ASR 实际使用的后端：原生 N-API addon 可用则为 native（多线程），否则走 WASM（单线程）。
- * 结果只用于输出可诊断信息，不参与判定——判定仍用统一预算，避免为环境差异造两套阈值。
- */
-function detectSherpaBackend() {
-  try {
-    const req = createRequire(join(pluginRoot, 'package.json'))
-    const native = req('sherpa-onnx-node')
-    return typeof native?.OnlineRecognizer === 'function'
-      ? { backend: 'native', threads: '多线程(默认 4)' }
-      : { backend: 'wasm', threads: '1' }
-  } catch {
-    return { backend: 'wasm', threads: '1' }
-  }
 }
 
 function wavToSamples(buf) {
@@ -97,12 +83,9 @@ async function main() {
   try {
   const harnessPath = await buildHarness(workDir)
   const mod = await import(pathToFileURL(harnessPath).href)
-  const { createAsrRuntime, createSherpaVitsEngine, pcmToWav } = mod
+  const { createAsrRuntime, createSherpaKokoroEngine } = mod
   const cacheDir = process.env.DSHVM_MODEL_CACHE || join(process.env.HOME || '/root', '.cache', 'dsh-voice-mode', 'models')
   const SOURCE_TEXT = '今天天气很好，我们一起去公园散步吧。'
-  // 记录实际解析到的运行时栈与后端：延迟预算的绝对值和后端强相关（WASM 单线程 vs 原生 addon），
-  // 失败时必须能从输出判断是「真回归」还是「换了后端/机器」。2026-11-26 升级 sherpa-onnx 2.0.3 后实测：
-  // 同一预算在 WASM 单线程下 5s 定稿 6.1s（旧 1.13.6 为 11.0s），故不按后端拆档，只把后端打进输出。
   const knownVersions = (names) => names.map((n) => {
     try {
       const pkgPath = join(pluginRoot, 'node_modules', n, 'package.json')
@@ -111,33 +94,33 @@ async function main() {
       return n + '@(未安装)'
     }
   }).join(' ')
-  const { backend, threads } = detectSherpaBackend()
   console.log('offline-gates：cache=' + cacheDir)
-  console.log('offline-gates：栈=' + knownVersions(['sherpa-onnx', 'sherpa-onnx-node']) + ' / 后端=' + backend + ' / 线程=' + threads)
+  console.log('offline-gates：栈=' + knownVersions(['sherpa-onnx', 'sherpa-onnx-node']) + ' / Kokoro=CPU / Qwen3-ASR=MLX')
 
-  const tts = createSherpaVitsEngine({ kind: 'vits', cacheDir, modelHost: () => '', allowCustomHost: false, broadcast: () => undefined })
+  const tts = createSherpaKokoroEngine({ cacheDir, modelHost: () => '', allowCustomHost: false, broadcast: () => undefined })
   let wav
   const ttsStart = Date.now()
   try {
-    const pcm = await tts.synthesize(SOURCE_TEXT)
+    const wavBuf = await tts.synthesize(SOURCE_TEXT)
     const ttsMs = Date.now() - ttsStart
-    const wavBuf = pcmToWav(pcm, 16000)
-    push('TTS：本地 VITS 合成成功', pcm.length > 0, pcm.length + ' 字节 / ' + ttsMs + 'ms')
+    push('TTS：本地 Kokoro FP32 合成成功', wavBuf.length > 44, wavBuf.length + ' 字节 / ' + ttsMs + 'ms')
     push('延迟：TTS 合成在预算内', ttsMs <= BUDGETS.ttsMs, ttsMs + 'ms / 预算 ' + BUDGETS.ttsMs + 'ms')
     writeFileSync(join(workDir, 'speech.wav'), wavBuf)
-    wav = wavToSamples(wavBuf)
+    const native = wavToSamples(wavBuf)
+    wav = { sampleRate: 16000, samples: resampleLinear(native.samples, native.sampleRate, 16000) }
   } finally {
     await tts.close?.()
   }
 
   const runtime = createAsrRuntime({
-    cacheDir, modelHost: () => '', senseVoice: () => true, silenceMs: () => 1200,
-    senseITN: () => true, allowCustomHost: false, broadcast: () => undefined, bargeInMode: () => 'auto',
+    cacheDir, modelHost: () => '', retranscribe: () => true, silenceMs: () => 1200,
+    allowCustomHost: false, broadcast: () => undefined, bargeInMode: () => 'auto',
   })
   const sid = 'offline-gates'
   try {
     const chunk = Math.round(wav.sampleRate * 0.1)
     const t0 = Date.now()
+    await runtime.warmupAsr(DEFAULT_ASR_MODEL)
     let firstPartialMs = null
     let firstText = ''
     for (let off = 0, i = 0; off + chunk <= wav.samples.length && i < 120; off += chunk, i++) {
@@ -189,7 +172,7 @@ async function main() {
       const doc = [
         '# 离线门禁替跑结果（' + new Date().toISOString() + '）',
         '',
-        '命令：node test/offline-gates.mjs --write-doc（真实 VITS 合成 → 真实 ASR 识别闭环，不依赖麦克风/浏览器）。',
+        '命令：node test/offline-gates.mjs --write-doc（真实 Kokoro FP32 合成 → 真实 ASR 识别闭环，不依赖麦克风/浏览器）。',
         '',
         '| 门禁 | 结果 | 证据 |',
         '| --- | --- | --- |',

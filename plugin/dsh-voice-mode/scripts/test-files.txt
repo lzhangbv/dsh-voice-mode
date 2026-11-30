@@ -8,13 +8,11 @@ test/endpoint.test.mjs
 test/endpoint-short.test.mjs
 test/endpoint-hesitation.test.mjs
 test/resample.test.mjs
-test/sense-worker.test.mjs
 test/detect-route.test.mjs
 test/verify-client.mjs
-test/asr-host-rebuild.test.mjs
+test/asr-qwen.test.mjs
 test/barge-in-manual.test.mjs
 test/barge-in-detect-behavior.test.mjs
-test/sense-lang.test.mjs
 test/caption-a11y.test.mjs
 test/emotion.test.mjs
 test/emotion-tts-local.test.mjs

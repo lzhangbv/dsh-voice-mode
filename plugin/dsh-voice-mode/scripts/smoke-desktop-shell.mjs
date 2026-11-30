@@ -155,9 +155,9 @@ const edge = await safeDecode('zh-CN-XiaoxiaoNeural')
 if (edge.status === 502 || edge.status === 429) console.log(`  - 跳过 Edge 解码检查（预览返回 ${edge.status}，可能无外网）`)
 else edge.ok ? ok(`Edge 云端语音（${edge.type}）在桌面端 Chromium 解码并有声音（${edge.duration}s）`) : bad(`Edge 音频解码失败：${JSON.stringify(edge)}`)
 const setEngine = (e) => api('/voice-mode/settings', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ttsEngine: e }) })
-if ((await setEngine('vits')).status === 200) {
-  const vits = await safeDecode('suyingxue')
-  vits.ok ? ok(`本地 VITS 语音（${vits.type}）解码并有声音（${vits.duration}s）`) : bad(`VITS 音频解码失败：${JSON.stringify(vits)}`)
+if ((await setEngine('kokoro')).status === 200) {
+  const kokoro = await safeDecode('zf_xiaobei')
+  kokoro.ok ? ok(`本地 Kokoro 语音（${kokoro.type}）解码并有声音（${kokoro.duration}s）`) : bad(`Kokoro 音频解码失败：${JSON.stringify(kokoro)}`)
   await setEngine('edge')
 }
 

@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { TTS_ENGINE_KINDS, LOCAL_ENGINE_KINDS, CLOUD_ENGINE_KINDS, asTtsEngineKind, isCloudEngine, isLocalEngine, isThirdPartyEngine, usesBilingualSample } from '../src/engine-kind.ts'
+import { TTS_ENGINE_KINDS, LOCAL_ENGINE_KINDS, CLOUD_ENGINE_KINDS, asTtsEngineKind, isCloudEngine, isLocalEngine, isThirdPartyEngine, usesBilingualSample, migrateTtsSettings } from '../src/engine-kind.ts'
 
 const read = (p) => readFileSync(new URL(p, import.meta.url), 'utf8')
 let passed = 0
@@ -34,10 +34,10 @@ t('判别函数：云端/本地互斥且覆盖全部', () => {
   assert.equal(isLocalEngine('unknown'), false)
 })
 
-t('未知/非法值统一回落 vits（与设置卡既有语义一致）', () => {
-  assert.equal(asTtsEngineKind('mimo'), 'mimo')
-  assert.equal(asTtsEngineKind(undefined), 'vits')
-  assert.equal(asTtsEngineKind('nope'), 'vits')
+t('未知/非法值统一回落 Kokoro（与设置卡既有语义一致）', () => {
+  assert.equal(asTtsEngineKind('mimo'), 'kokoro')
+  assert.equal(asTtsEngineKind(undefined), 'kokoro')
+  assert.equal(asTtsEngineKind('nope'), 'kokoro')
 })
 
 t('host 设置 schema 的 ttsEngine 联合由清单派生（不再手写字面量）', () => {
@@ -69,17 +69,17 @@ t('云端/本地/第三方 三分类互斥且覆盖全部引擎', () => {
     assert.ok(cloud !== local, `${k} 必须且只能属于云端或本地`)
     if (third) assert.ok(cloud, `${k} 是第三方远程引擎，必须同时属云端`)
     if (k === 'edge') { assert.ok(cloud); assert.ok(!third, 'edge 是官方通道，不算第三方') }
-    if (k === 'openai' || k === 'mimo') assert.ok(third, `${k} 应属第三方远程`)
+    if (k === 'openai') assert.ok(third, `${k} 应属第三方远程`)
   }
   assert.equal(isThirdPartyEngine('edge'), false)
   assert.equal(isThirdPartyEngine('vits'), false)
   assert.equal(isThirdPartyEngine('nope'), false)
 })
 
-t('试听例句双语判据：kokoro/openai/mimo 双语，edge/vits 不是', () => {
+t('试听例句双语判据：Kokoro 和 OpenAI 使用双语例句', () => {
   // 回归背景：曾把 edge 当普通云端 → 英文音色被塞中文例句（i18n-protocol 测试抓到）
   for (const k of TTS_ENGINE_KINDS) {
-    const expected = k === 'kokoro' || k === 'openai' || k === 'mimo'
+    const expected = k === 'kokoro' || k === 'openai'
     assert.equal(usesBilingualSample(k), expected, `${k} 的双语判据不符`)
   }
   assert.equal(usesBilingualSample('unknown'), false)
@@ -89,4 +89,18 @@ t('asTtsEngineKind 覆盖全部合法值（不做静默改写）', () => {
   for (const k of TTS_ENGINE_KINDS) assert.equal(asTtsEngineKind(k), k)
 })
 
+t('退役引擎迁移到 Kokoro FP32；其他设置与现有 Kokoro 音色保持原值', () => {
+  for (const retired of ['vits', 'mimo']) {
+    assert.deepEqual(migrateTtsSettings({ ttsEngine: retired, voice: 'legacy', rate: 1 }), {
+      ttsEngine: 'kokoro', voice: 'zf_xiaobei', rate: 1,
+    })
+  }
+  assert.deepEqual(migrateTtsSettings({ ttsEngine: 'moss', voice: 'Yuewen', rate: 1.2 }), {
+    ttsEngine: 'edge', voice: 'zh-CN-XiaoxiaoNeural', rate: 1.2,
+  })
+  assert.equal(isLocalEngine('moss'), false)
+  assert.deepEqual(migrateTtsSettings({ ttsEngine: 'kokoro', kokoroModel: 'int8', voice: 'zf_xiaoyi' }), {
+    ttsEngine: 'kokoro', voice: 'zf_xiaoyi',
+  })
+})
 console.log(`\n${passed} passed`)

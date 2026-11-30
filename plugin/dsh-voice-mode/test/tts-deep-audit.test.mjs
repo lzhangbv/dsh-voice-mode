@@ -343,12 +343,11 @@ test('I10: OpenAI/MiMo close 后不触发回退；tts-local 冷启动 init 期 i
       plugins: [{ name: 'm', setup(b) { b.onResolve({ filter: /^\.\/models\.ts$/ }, () => ({ path: join(tmp, 'models-stub.mjs') })) } }],
       logLevel: 'silent',
     })
-    const { createSherpaLocalEngine } = await import(pathToFileURL(out).href)
+    const { createSherpaKokoroEngine } = await import(pathToFileURL(out).href)
     let init1Entered
     const init1Promise = new Promise((r) => (init1Entered = r))
     globalThis.__i10_init1 = init1Entered
-    const eng = createSherpaLocalEngine({
-      kind: 'vits',
+    const eng = createSherpaKokoroEngine({
       cacheDir: tmp,
       modelHost: () => '',
       allowCustomHost: false,

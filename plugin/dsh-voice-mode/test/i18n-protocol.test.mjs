@@ -137,9 +137,8 @@ t('normalizePromptLang：缺失/非法/旧客户端 → zh；zh* → zh；其它
 })
 
 console.log('试听例句（由音色语种决定，与界面语言无关）')
-t('kokoro 混合；vits 中文；edge 按 ShortName 语种前缀；未收录语种英文', () => {
+t('Kokoro 混合；edge 按 ShortName 语种前缀；未收录语种英文', () => {
   assert.equal(P.previewSample('kokoro', 'zf_xiaobei'), '你好，欢迎使用语音模式。Hello, welcome to voice mode.')
-  assert.equal(P.previewSample('vits', 'suyingxue'), '你好，欢迎使用语音模式。')
   assert.equal(P.previewSample('edge', 'zh-CN-XiaoxiaoNeural'), '你好，欢迎使用语音模式。')
   assert.equal(P.previewSample('edge', 'zh-HK-HiuMaanNeural'), '你好，欢迎使用语音模式。')
   assert.equal(P.previewSample('edge', 'en-US-AriaNeural'), 'Hello, welcome to voice mode.')

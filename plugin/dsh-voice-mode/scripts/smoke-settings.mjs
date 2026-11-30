@@ -335,7 +335,7 @@ try {
     // 热生效：改朗读引擎后 /config 立即反映（走 applyVset 重建引擎，与 ≤0.1.6 的 watch 语义一致），再恢复
     const cfgEngine = () => page.evaluate(async () => (await (await fetch('/voice-mode/config')).json()).ttsEngine)
     const origEngine = await cfgEngine()
-    const target = origEngine === 'vits' ? 'edge' : 'vits'
+    const target = origEngine === 'kokoro' ? 'edge' : 'kokoro'
     const sEng = await rawPost({ ttsEngine: target })
     const nowEngine = await cfgEngine()
     sEng === 200 && nowEngine === target ? ok(`引擎热切换生效（${origEngine} → ${nowEngine}）`) : bad(`引擎热切换失败：status=${sEng} 现=${nowEngine}`)

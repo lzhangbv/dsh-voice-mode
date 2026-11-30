@@ -53,7 +53,8 @@ const asrHostStub = stub('asr-host.mjs', `
 export function createAsrRuntime() {
   return {
     warmup: () => {},
-    warmupSense: async () => {},
+    warmupAsr: async () => {},
+    releaseUnusedQwen: () => {},
     markStale: () => {},
     modelStatus: () => ({ asr: { ready: false }, vad: { ready: false }, sense: { enabled: false, ready: false } }),
     dispose: () => {},
@@ -100,7 +101,7 @@ const ttsLocalStub = stub('tts-local.mjs', absorbBody + `
 export function createSherpaVitsEngine() { return absorb() }
 export function createSherpaKokoroEngine() { return absorb() }
 export const TTS_MODEL_REPO = ''
-export function kokoroModelDir() { return '' }
+export const KOKORO_MODEL_DIR_FP32 = 'kokoro-fp32'
 `)
 // 分句器最小可用实现（⑧ 段需 host 真切句入队）：按句末标点切；flush 吐出残留半句
 // （与真 segmenter 同口径——⑧ 的「停止朗读」用例要覆盖 tap finally 里那条 flush 入队路径）。

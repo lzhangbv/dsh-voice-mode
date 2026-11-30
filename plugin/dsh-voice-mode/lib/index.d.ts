@@ -4,8 +4,7 @@ import type z from '@deepseek-ai/schemastery'
 export declare const name = 'voice-mode'
 export declare const inject: string[]
 
-export type TtsEngineKind = 'edge' | 'vits' | 'kokoro' | 'openai' | 'mimo'
-export type KokoroModel = 'int8' | 'fp32'
+export type TtsEngineKind = 'edge' | 'kokoro' | 'openai'
 
 export interface AsrReplacement {
   from: string[]
@@ -21,29 +20,14 @@ export interface OpenAiTtsConfig {
   instructions: string
   responseFormat: 'mp3' | 'wav'
   timeoutMs: number
-  fallback: 'none' | 'vits' | 'kokoro'
+  fallback: 'none' | 'kokoro' | 'moss' | 'vits'
   fallbackVoice: string
 }
 
 export declare const OpenAiTtsConfig: z<OpenAiTtsConfig>
 
-export interface MimoTtsConfig {
-  apiKey: string
-  baseUrl: string
-  model: string
-  voice: string
-  instructions: string
-  responseFormat: 'wav' | 'mp3'
-  timeoutMs: number
-  fallback: 'none' | 'vits' | 'kokoro'
-  fallbackVoice: string
-}
-
-export declare const MimoTtsConfig: z<MimoTtsConfig>
-
 export interface VoiceSettingsValue {
   ttsEngine: TtsEngineKind
-  kokoroModel: KokoroModel
   voice: string
   rate: number
   interruptLevel: 0 | 1 | 2
@@ -62,10 +46,10 @@ export interface VoiceSettingsValue {
   shortcut: string
   composerShortcut: string
   spokenFormat: boolean
-  senseVoice: boolean
+  asrModel: 'qwen3-asr' | 'qwen3-asr-1.7b'
+  retranscribe: boolean
   wakeWord: string
   toolBeep: boolean
-  senseITN: boolean
   captionFontSize: 0 | 1 | 2 | 3
   captionMaxWidth: 0 | 1 | 2
   backchannelYield: boolean
@@ -88,10 +72,8 @@ export interface Config {
   enabled: boolean
   cacheDir: string
   modelHost: string
-  ttsEngine: TtsEngineKind
-  kokoroModel: KokoroModel
+  ttsEngine: TtsEngineKind | 'vits' | 'mimo' | 'moss'
   openaiTts: OpenAiTtsConfig
-  mimoTts: MimoTtsConfig
   allowLan: boolean
   asrReplacements: AsrReplacement[]
   allowCustomModelHost: boolean
@@ -112,10 +94,11 @@ export interface Config {
   shortcut: string
   composerShortcut: string
   spokenFormat: boolean
-  senseVoice: boolean
+  asrModel: 'zipformer' | 'qwen3-asr' | 'qwen3-asr-1.7b'
+  retranscribe?: boolean
+  senseVoice?: boolean
   wakeWord: string
   toolBeep: boolean
-  senseITN: boolean
   captionFontSize: 0 | 1 | 2 | 3
   captionMaxWidth: 0 | 1 | 2
   backchannelYield: boolean

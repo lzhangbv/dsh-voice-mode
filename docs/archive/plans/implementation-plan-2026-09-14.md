@@ -93,7 +93,7 @@ R24 评估"需要 temp file 写入机制（~70-100 行）"。**本轮核实 sher
 | `src/index.ts` | zod schema（`toolBeep` 项 L229-232 后） | 新增两键 | `asrHotwords: z.string().default(d.asrHotwords).description('热词偏置：每行一个词或「词:分数」（如 dsh-voice-mode:2.5）；留空关闭。需重进语音模式生效')` / `asrHotwordsScore: z.number().min(1).max(5).default(d.asrHotwordsScore).description('热词基准偏置分（1.5 默认；越大越强，过大可能伤普通识别')` |
 | `src/index.ts` | `createAsrRuntime` 调用 L374-382 | 传 getter | `hotwordsBuf: () => vset.asrHotwords.trim()` / `hotwordsScore: () => vset.asrHotwordsScore` |
 | `src/asr-host.ts` | `AsrRuntimeOptions` L75-87 | 新增 | `hotwordsBuf: () => string` / `hotwordsScore: () => number` |
-| `src/asr-host.ts` | `getRecognizer` L250-268 | **缓存失效 + 传参** | 见 3.3（本批唯一易错点） |
+| 旧识别宿主 | `getRecognizer` L250-268 | **缓存失效 + 传参** | 见 3.3（本批唯一易错点） |
 | `src/asr-hotwords.ts`（**批 1 执行时经计划维护者裁决补记的新文件**） | 新文件 | 纯函数模块 | `buildHotwordsConfig`（空 hw→`{}` spread 保 I10）+ `buildHotwordsKey`（NUL 分隔指纹）；无状态无 IO，供 asr-host 与单测共用 |
 | `src/settings-form.tsx` | secRecognition（senseVoice Row L1062 后） | 新增 Row | textarea（rows=4，placeholder 每行一词）+ score 数字框 |
 | `src/strings.ts` | zh/en 各加 2 键 | — | `asrHotwords: '识别热词'` / `descAsrHotwords: '每行一个词或「词:分数」…'` + en |
@@ -477,7 +477,7 @@ I / J 独立可并行
 | IM-1+IM-2 截图脚本 + MANIFEST | `98bae1e` | `screenshots/scripts/capture.mjs` CONFIG_FIELDS 7→4 字段（senseITN/captionFontSize/captionMaxWidth/backchannelYield）；`screenshots/MANIFEST.md` S03/S04 删整行（S01-S02 + S05-S12 共 10 张）|
 | IM-3 用户面向 README + CONTEXT | `2bb6f72` | 根 `CONTEXT.md` 设置语义表删 asrHotwords/asrHotwordsScore/recognitionLanguage 三行；`plugin/README.md` + `plugin/README.en.md` 中英对照 8 处已删字段引用删（含故障排查「热词不生效」）|
 | IM-4 真机验收门禁 | `bbd5a67` | `docs/qa/must-verify-manually.md` 5 项必过表 → 3 项（字幕 / 让位 / 60s 长段）；`docs/qa/real-machine-acceptance-checklist.md` 阶段 2 砍 2.1/2.2 + 默认值表 7→4 + 阶段标题「批 1-5」→「批 2/3/5」|
-| M1-M3 注释 / symbol 残留清理 | `76cab3b` | `test/strings-coverage.test.mjs` 顶部注释与 NEW_FIELDS 一致化（7→4）+ L254-255 示例改用未砍字段（asrHotwords → senseITN）；`src/asr-host.ts` markStale jsdoc 删 getRecognizer:267-274 路径引用（M3 no-op，grep 实证 0 命中）|
+| M1-M3 注释 / symbol 残留清理 | `76cab3b` | `test/strings-coverage.test.mjs` 顶部注释与 NEW_FIELDS 一致化（7→4）+ L254-255 示例改用未砍字段（asrHotwords → senseITN）；旧识别宿主的 markStale jsdoc 删 getRecognizer:267-274 路径引用（M3 no-op，grep 实证 0 命中）|
 
 ### 12.9.5 §12.9 与原 §12 不冲突说明
 

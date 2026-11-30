@@ -42,7 +42,7 @@ const probeNode: NodeProbe = (command, env) => {
 
 export const NATIVE_RUNTIME_UNAVAILABLE =
   'Local Kokoro cannot run inside the Electron-based desktop host (native add-on blocked: "External buffers are not allowed"). ' +
-  'Install Node.js >= 18 on PATH (or set DSHVM_NODE to its path), or switch the read-aloud engine to Edge or VITS.'
+  'Install Node.js >= 18 on PATH (or set DSHVM_NODE to its path), or switch the read-aloud engine to Edge.'
 
 /** 稳定错误码：客户端按界面语言翻译（host 不发自然语言文案），message 为英文机器可读/日志文本。 */
 export class NativeRuntimeUnavailableError extends Error {

@@ -355,12 +355,12 @@ test('I17/I18: asr-notice 5s 自清、stopReading 不被 skipAudio 降级、pend
     await r.flush()
     assert.equal(r.button().props['data-state'], 'on')
 
-    // 2) asr-notice (sense_degraded) 触发 5s 自动清除
-    c.emit('asr-notice', { code: 'sense_degraded' })
+    // 2) asr-notice (retranscribe_failed) 触发 5s 自动清除
+    c.emit('asr-notice', { code: 'retranscribe_failed', sessionId: 'A' })
     await r.flush()
-    assert.ok(c.bus.ui.notice, '收到 sense_degraded 应展示提示')
+    assert.ok(c.bus.ui.notice, '收到 retranscribe_failed 应展示提示')
     await r.advance(5100)
-    assert.equal(c.bus.ui.notice, null, 'sense_degraded 提示必须在 5s 后自动清除')
+    assert.equal(c.bus.ui.notice, null, 'retranscribe_failed 提示必须在 5s 后自动清除')
 
     // 3) stopReading 设 STOP_READING_LINE 后再 skipAudio：拒绝线单调不降级
     c.bus.stopReading(true)

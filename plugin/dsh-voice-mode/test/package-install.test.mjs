@@ -63,7 +63,7 @@ t('运行时依赖的已安装清单均不带 preinstall/install/postinstall（p
 })
 
 console.log('产物的模块请求')
-for (const file of ['lib/index.js', 'lib/msedge-tts.cjs', 'lib/sense-worker.mjs', 'lib/tts-vits-worker.cjs']) {
+for (const file of ['lib/index.js', 'lib/msedge-tts.cjs', 'scripts/qwen-asr.py', 'lib/tts-vits-worker.cjs']) {
   t(`${file}：只引用 Node 核心模块（node: 前缀）、相对路径或已声明的运行时依赖`, () => {
     assert.ok(existsSync(join(root, file)), `${file} 不存在（先 node build.mjs）`)
     const declared = new Set([...Object.keys(pkg.dependencies ?? {}), ...Object.keys(pkg.peerDependencies ?? {})])
@@ -88,7 +88,7 @@ t('host 产物不使用 createRequire(import.meta.url)（合成父路径会被 d
 
 console.log('随包文件与许可')
 t('package.json files 覆盖全部运行时产物与许可说明', () => {
-  for (const f of ['lib/index.js', 'lib/msedge-tts.cjs', 'lib/client.js', 'lib/sense-worker.mjs', 'lib/tts-vits-worker.cjs', 'THIRD_PARTY_NOTICES.md', 'locale/*.json', 'icon.svg']) {
+  for (const f of ['lib/index.js', 'lib/msedge-tts.cjs', 'lib/client.js', 'scripts/qwen-asr.py', 'lib/tts-vits-worker.cjs', 'THIRD_PARTY_NOTICES.md', 'locale/*.json', 'icon.svg']) {
     assert.ok(pkg.files.includes(f), `files 缺 ${f}`)
   }
   // lib 目录里每个会被加载的产物都在 files 里（忽略中间/隐藏文件）

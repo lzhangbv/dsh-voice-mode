@@ -48,7 +48,7 @@ t('文案诚实：四档分组，白名单字段归「下次进入」不再声�
   // M-1：口语化提示词/模型镜像归即时档（源码自述 index.ts:136-137/691），不得在第四档
   assert.ok(/即时[^；]*口语化提示词/.test(note), '口语化提示词应归即时档（对后续回复生效）')
   assert.ok(/即时[^；]*模型镜像/.test(note), '模型镜像应归即时档（下次下载尝试即生效）')
-  assert.ok(note.includes('定稿重译'), '第二档应用卡片行名「定稿重译」（避免与 Kokoro 模型精度撞名，M-2）')
+  assert.ok(note.includes('二次识别'), '第二档应使用卡片的「二次识别」标签')
   assert.ok(note.includes('四档'), '缺四档分组框架')
   assert.ok(note.includes('下次进入语音模式'), '缺第四档（下次进入）')
   assert.ok(note.includes('当前生效值'), '缺生效值提示')
@@ -174,7 +174,7 @@ t('strings（R1 M-2）：*Label 孪生 base 键零死键（批 C 双轨残留清
   const dead = twins.filter((k) => !srcFiles.some((s) => new RegExp(`\\b(?:t|tr)\\((['"\`])${k}\\1\\)`).test(s)))
   assert.deepEqual(dead, [], `孪生 base 死键：${dead.join(', ')}（*Label 已是行标题唯一真源）`)
   // R1 点名的 5 个死键必须已删、*Label 标题键必须在。
-  for (const k of ['senseITN', 'backchannelYield', 'bargeInSalvage', 'yieldMs', 'kokoroModel']) {
+  for (const k of ['retranscribe', 'backchannelYield', 'bargeInSalvage', 'yieldMs']) {
     assert.ok(!zhKeys.includes(k), `${k} 死键未删`)
     assert.ok(zhKeys.includes(`${k}Label`), `${k}Label 标题键缺失`)
   }

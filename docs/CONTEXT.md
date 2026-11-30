@@ -14,9 +14,9 @@ dsh-voice-mode 为 DeepSeek Harness 提供会话内全双工语音对话能力�
 
 - **宿主侧（[plugin/dsh-voice-mode/src/](../plugin/dsh-voice-mode/src/)）**
   - `src/index.ts`（`apply` 路由注册、SSE 广播、单活会话、`createVoiceSettingsSchema`）
-  - `src/asr-host.ts` 与 `src/sense-worker.ts`（`AsrHost` 流式识别、SenseVoice 定稿、服务端 VAD 检测）
+  - `src/asr-host.ts`（`createAsrRuntime` 流式识别、定稿和服务端 VAD）、`src/qwen-asr.ts`（`createQwenAsr` 管理本地 MLX 工作进程）
   - `src/tts-queue.ts`（`TtsQueue` 按句合成队列、单句重试预算、epoch 打断）
-  - `src/tts-local.ts` 与 `src/tts-vits-worker.ts`（`createSherpaLocalEngine` 本地 VITS 与按需动态加载 `loadNativeSherpa` 的 Kokoro 子进程）
+  - `src/tts-local.ts` 与 `src/tts-vits-worker.ts`（`createSherpaKokoroEngine` 与按需加载 `loadNativeSherpa` 的 Kokoro FP32 子进程）
   - `src/tts-runtime.ts`（`resolveNativeRuntime` Electron 宿主独立 Node 探测）
   - `src/tts-openai.ts`、`src/tts-mimo.ts`、`src/online-tts.ts`（`OpenAiTtsEngine`、`MimoTtsEngine`、`resolveOnlineTts` 预设与逐预设密钥优先级）
   - `src/models.ts`（`ensureModelFile` 模型断点下载与 SHA256 校验）

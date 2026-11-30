@@ -7,7 +7,7 @@
  *   --use-file-for-fake-audio-capture 当麦克风输入（循环播放）。会话：经 dsh RPC（session/create）创建真实会话。
  * --loop：完整闭环（需宿主有 LLM 凭据，如 full-e2e.sh 的隔离实例）：说话 → 识别 → 自动发送 → LLM 回复 → 朗读音频帧到达客户端、无 tts-error。
  * 用法：node scripts/smoke-voice-chain.mjs <宿主启动 URL> [--loop]   环境变量：DSHVM_ELECTRON=<electron> 时在桌面端外壳里跑（需 xvfb-run）
- *        DSHVM_MODEL_CACHE=<模型缓存目录>（默认 ~/.cache/dsh-voice-mode/models）；缺 VITS/zipformer 模型则跳过
+ *        DSHVM_MODEL_CACHE=<模型缓存目录>（默认 ~/.cache/dsh-voice-mode/models）；语音输入要求 Apple 芯片 Mac；缺本地 VITS 模型则跳过
  * 仅适用 dsh ≥0.1.7（桌面端外壳路径；Chromium 路径对 ≥0.1.5 的 RPC 形态通用）。
  */
 import { chromium, _electron as electron } from 'playwright-core'
@@ -29,9 +29,11 @@ if (!url) { console.error('用法: node scripts/smoke-voice-chain.mjs <宿主启
 const here = dirname(fileURLToPath(import.meta.url))
 const cache = process.env.DSHVM_MODEL_CACHE || join(homedir(), '.cache', 'dsh-voice-mode', 'models')
 const V = join(cache, 'csukuangfj', 'sherpa-onnx-vits-zh-ll')
-const Z = join(cache, 'csukuangfj', 'sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30')
-if (!existsSync(join(V, 'model.onnx')) || !existsSync(join(Z, 'encoder.int8.onnx'))) {
-  console.log(`  - 跳过：本机未缓存 VITS / zipformer 模型（${cache}）`); process.exit(0)
+if (!always && (process.platform !== 'darwin' || process.arch !== 'arm64')) {
+  console.log('  - 跳过：Qwen3-ASR 需要 Apple 芯片 Mac'); process.exit(0)
+}
+if (!existsSync(join(V, 'model.onnx'))) {
+  console.log(`  - 跳过：本机未缓存 VITS 模型（${cache}）`); process.exit(0)
 }
 let failed = false
 const ok = (m) => console.log(`  ✓ ${m}`)

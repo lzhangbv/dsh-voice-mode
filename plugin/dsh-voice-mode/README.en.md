@@ -16,12 +16,12 @@ Full-duplex voice conversation plugin for **DeepSeek Harness (DSH)** across Web 
 
 ## Key Capabilities
 
-- **Host-side streaming speech recognition (ASR / STT)**: runs `zipformer2` streaming recognition and optional `SenseVoice` finalization (punctuation + inverse text normalization) locally via `sherpa-onnx`. Words stream into the composer draft as you speak, use a 500 ms silence threshold, and auto-send after a 20 ms wait following finalization by default (or stay in the draft as dictation when auto-send is off).
+- **Local speech recognition (ASR / STT)**. Choose Qwen3-ASR 1.7B 8-bit (default) or 0.6B 8-bit. Both stream text into the editable draft as you speak. The default silence threshold is 500 ms and the default auto-send delay is 20 ms.
 - **Three interaction modes**: **Continuous listening (`toggle`)**, **Push-to-talk (`hold`, via pointer/touch on the mic button or holding `Ctrl` / macOS `⌃ Control`)**, and **One-shot (`once`)** — switchable live from Settings, right-click menu, or touch `⋯` menu.
 - **Desktop voice in the background**: once continuous listening is active, switching apps still allows you to speak, interrupt playback, and submit voice instructions. Leaving voice mode or reaching the idle timeout stops microphone capture.
 - **End voice mode by speaking**: say “End the voice conversation” to stop microphone capture and playback. The chat remains available for typing and receiving job results.
 - **Microphone mute**: select “Mute microphone” beside the voice button to suspend capture while you type or listen to spoken replies. Select “Unmute” to speak again.
-- **Five read-aloud TTS engines**: Microsoft Edge online TTS with Xiaoxiao by default, plus local Chinese `vits` and offline bilingual zh+en `kokoro` (103 voices); 7 built-in OpenAI-compatible online presets (with independent per-preset API keys) plus custom endpoints; and Xiaomi MiMo TTS — with automatic 30-second local fallback on remote timeout or failure.
+- **Three read-aloud engine options**. Local Models (Kokoro FP32), Edge Cloud (Xiaoxiao by default), and OpenAI Compatible (built-in presets and custom endpoints).
 - **Live caption overlay & compact button UI**: bottom-right caption overlay with 4 font-size tiers, 3 width tiers, mobile safe-area inset handling, and recent 8-sentence history; turning off both the status bar and captions folds all voice indicators, timers, and error badges onto the single mic button.
 - **True barge-in & backchannel yielding**: speaking during playback cancels queued audio and keeps the agent turn running while salvaging the 250 ms pre-onset speech buffer so initial syllables are not swallowed; short backchannels (`right`, `嗯`, `对`) pause playback for 1.5 s instead of aborting the reply; loudspeaker setups without native echo cancellation automatically degrade to hold-to-interrupt.
 - **Editable post-ASR replacements & wake word**: maintain custom post-recognition replacement rules with hit counters right inside the Settings panel, with optional pre-send LLM typo correction and standby wake-word activation.
@@ -51,7 +51,9 @@ pnpm run build
 dsh plugin --profile web add .
 ```
 
-Restart the DSH host process after installing or updating the bundle. On first entry into voice mode, the plugin lazily downloads the local recognition models (~160 MB streaming model + optional ~228 MB SenseVoice model, with `.part` resume and live progress in the status bar; users in mainland China can set `modelHost` to `https://hf-mirror.com`, or pre-download via `npm run prefetch` inside the package directory).
+Restart the DSH host once after installing or updating the bundle. Previous Zipformer settings migrate to 1.7B. Existing Qwen selections and second-pass preferences are preserved.
+
+**Qwen3-ASR on Apple Silicon**. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) on the host Mac. Under **Settings → Voice Mode → Advanced**, choose **Qwen3-ASR 0.6B 8-bit** or **1.7B 8-bit** and re-enter voice mode. DeepSeek can stay open. The first use prepares an isolated Python environment and downloads the chosen weights to the local Hugging Face cache. Use **Prepare model** to download ahead of time. Both models work offline after download and share the existing captions, endpointing, auto-send, and wake word settings.
 
 ---
 
@@ -83,16 +85,15 @@ Restart the DSH host process after installing or updating the bundle. On first e
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `ttsEngine` | `edge` | Read-aloud engine: `vits` local Chinese / `edge` Microsoft online (default) / `kokoro` local zh+en / `openai` OpenAI-compatible server / `mimo` Xiaomi MiMo; **applies live** |
-| `kokoroModel` | `fp32` | Kokoro model precision: `int8` (~109 MB, CPU-friendly) / `fp32` (default, ~311 MB, higher fidelity); shares 103 voices; **applies live** |
-| `voice` | Edge Xiaoxiao | Voice id: 5 VITS speakers; 103 Kokoro voices (dropdown + ◀▶ stepper, popular male voices `62/68/75/76` pinned); 322 Edge voices; inline "Preview" button synthesizes a sample live; **applies live** |
+| `ttsEngine` | `edge` | Stored values are `kokoro` (FP32), `edge`, and `openai`. Applies live |
+| `voice` | Edge Xiaoxiao | Voice selected for the active engine. Kokoro has 103 voices. Applies live |
 | `rate` | `1.1` | Playback speed multiplier (`0.5` slow – `2.0` fast); **applies live** |
 | `interruptLevel` | `0` | Barge-in sensitivity (host VAD frame count + echo gate): `0` high threshold (3 frames) / `1` medium (2 frames) / `2` low (1 frame) |
 | `bargeInMode` | `detect` | Barge-in mode: `detect` probes native browser echo cancellation (falls back to hold-to-interrupt during playback when inactive) / `auto` speak-to-interrupt (headphones) / `manual` hold mic or `Ctrl` to interrupt (loudspeakers) |
 | `echoGateDb` | `6` | Fallback echo-gate threshold (`3`–`12` dB) used only when native AEC is unavailable |
 | `silenceMs` | `500` | Silence duration in milliseconds (`500`–`30000`) that ends a spoken sentence |
 | `idleTimeoutMinutes` | `5` | Minutes of inactivity before auto-exiting voice mode (`1`–`120`; playback and running turns renew activity, capped at 2 hours) |
-| `modelHost` | empty (official) | Model download mirror override (e.g. `https://hf-mirror.com` for mainland China); applies on the next download attempt |
+| `modelHost` | empty (official) | Download mirror for VAD and local TTS (e.g. `https://hf-mirror.com` for mainland China); applies on the next download attempt |
 | `autoSend` | `true` | Auto-send after silence (consecutive segments join into one message); when off, transcripts stay in the draft (holding `Ctrl` or releasing in `hold` still sends); **applies live** |
 | `autoSendDelayMs` | `20` | Extra delay after transcript finalization before auto-send, in milliseconds (`0`–`5000`; `0` skips this wait). Independent of the silence threshold. **Applies the next time voice mode is entered.** |
 | `autoResume` | `false` | Automatically re-enter voice mode when switching back to your last active voice session (off by default) |
@@ -105,14 +106,14 @@ Restart the DSH host process after installing or updating the bundle. On first e
 | `wakeWord` | empty (off) | Standby wake word (e.g. `你好小D`, 3–4 chars recommended): active in `toggle` standby only, can be spoken continuously with the command (prefix stripped), resets to standby after each utterance or barge-in |
 | `toolBeep` | `false` | Play a short subtle beep when the agent invokes a tool (off by default) |
 | `spokenFormat` | `true` | Inject a spoken-style prompt ("short natural sentences, no Markdown formatting") into active voice-mode replies only; **applies live** |
-| `senseVoice` | `true` | Re-transcribe finalized segments with SenseVoice for punctuation and ITN (disabling saves ~228 MB of model downloads and uses streaming zipformer only) |
-| `senseITN` | `true` | SenseVoice inverse text normalization (normalizes spoken numbers, dates, and currencies) |
+| `asrModel` | `qwen3-asr-1.7b` | Select `qwen3-asr` for the 0.6B model. Applies on the next voice-mode entry |
+| `retranscribe` | `false` | Run a second pass over the complete utterance with the selected Qwen checkpoint. An empty or failed second pass falls back to the streaming result |
 | `openaiPreset` | empty (manual) | Built-in online TTS preset: `siliconflow-cosyvoice2` / `siliconflow-fish` / `openrouter-openai` / `openai-official` / `groq-playai` / `selfhosted-kokoro` / `selfhosted-vllm` (or `custom`); **applies live** |
 | `openaiBaseUrl` | empty (preset/config) | Online TTS base URL override (priority: settings panel > preset > bundle config); **applies live** |
 | `openaiModel` | empty (preset/config) | Online TTS model override (same priority as `openaiBaseUrl`); **applies live** |
 | `openaiApiKey` | empty (config fallback) | Global fallback API key for OpenAI-compatible TTS (`0600` host-only storage, never returned to the browser); **applies live** |
 | `openaiApiKeys` | `{}` | Per-preset API key map (`{presetId: key}` stored host-side; switching presets automatically switches keys without 401 mismatches; API exposes booleans only); **applies live** |
-| `mimoApiKey` | empty (config fallback) | Dedicated Xiaomi MiMo API key (`api-key` header, isolated from OpenAI keys, host-only `0600` storage); **applies live** |
+| `mimoApiKey` | empty | Legacy compatibility field. Kept locally during upgrades and unused for synthesis |
 | `asrReplacements` | `[]` | Post-ASR replacement rules `[{from:[misheard], to:target}]` (up to 200 rules / 12 KB, rewrites partials and finals with hit counters); **applies live** |
 | `captionFontSize` | `0` | Caption font-size tier: `0`=12px / `1`=14px / `2`=18px / `3`=24px |
 | `captionMaxWidth` | `1` | Caption max-width tier: `0`=50vw / `1`=70vw / `2`=90vw |
@@ -123,7 +124,7 @@ Restart the DSH host process after installing or updating the bundle. On first e
 
 Auto-send requires the voice activity detector to confirm speech in the same segment. Unconfirmed transcripts stay out of the auto-send draft. With auto-send off, you can edit and submit the draft yourself. Push-to-talk also supports explicit submission.
 
-**Four effect-timing tiers**: ① **Immediate** (shortcuts, interaction mode, read-aloud scope, auto-send, caption/status-bar toggles, TTS engine/preset/keys/voice/rate, replacement rules, spoken-format prompt, model mirror) ② **Next recognition** (SenseVoice finalization, ITN) ③ **Next utterance** (silence threshold) ④ **Next voice-mode entry** (barge-in sensitivity/mode, echo gate, wake word, caption dimensions, idle timeout). Pending changes display a banner at the top of the settings card showing their **current effective values**.
+**Four effect-timing tiers**: ① **Immediate** (shortcuts, interaction mode, read-aloud scope, auto-send, caption/status-bar toggles, TTS engine/preset/keys/voice/rate, replacement rules, spoken-format prompt, model mirror) ② **Next recognition** (second-pass recognition) ③ **Next utterance** (silence threshold) ④ **Next voice-mode entry** (recognition model, barge-in sensitivity/mode, echo gate, wake word, caption dimensions, idle timeout). Pending changes display a banner at the top of the settings card showing their **current effective values**.
 
 ### Local Voices & Common Edge Voices
 
@@ -177,44 +178,9 @@ In addition to configuring everything in the GUI Settings panel, you can seed de
       instructions: ''
 ```
 
-### Xiaomi MiMo TTS (`ttsEngine: mimo`)
+### Local read-aloud models
 
-Xiaomi MiMo uses `POST /v1/chat/completions` audio output with an `api-key` header and keeps its credential strictly isolated from `openaiTts` (official docs: <https://mimo.mi.com>):
-
-```yaml
-- id: voice-mode
-  name: dsh-voice-mode
-  config:
-    ttsEngine: mimo
-    voice: 冰糖
-    mimoTts:
-      apiKey: ''
-      baseUrl: https://api.xiaomimimo.com/v1
-      model: mimo-v2.5-tts
-      voice: mimo_default
-      instructions: ''
-      responseFormat: wav
-      timeoutMs: 8000
-      fallback: kokoro
-      fallbackVoice: zf_xiaobei
-```
-
-### Post-ASR Replacement Rules (`asrReplacements`)
-
-Editable live in **Settings → Voice Mode → Advanced → Recognition replacements** (applies immediately), or seeded in YAML:
-
-```yaml
-- id: voice-mode
-  name: dsh-voice-mode
-  config:
-    asrReplacements:
-      - from: [ski男, ski 男]
-        to: Sakina
-```
-
-Rules starting or ending with ASCII letters/digits match whole words only (`sina` will not alter `Sinatra`), while CJK rules match longest-first substrings in a single pass across partial captions, composer drafts, and wake-word checks.
-
----
+Under Settings → Voice Mode → Read Aloud, select Local Models to use **Kokoro FP32**. It works offline after the model files are downloaded. Choose a voice and select Test Read Aloud to hear a sample. Switching applies immediately. Upgrades migrate VITS, Kokoro INT8, and MiMo selections to Kokoro FP32. A previous MOSS-TTS-Nano selection switches to Edge Xiaoxiao.
 
 ## Architecture & Host HTTP Routes
 
@@ -242,9 +208,9 @@ Rules starting or ending with ASCII letters/digits match whole words only (`sina
 
 | Capability | Plugin Behaviour | Data Destination |
 | --- | --- | --- |
-| **network** | `edge` sends spoken reply text to Microsoft's Read Aloud service; `openai` / `mimo` send spoken text to your selected preset or custom endpoint; local `vits` / `kokoro` synthesize completely offline after downloading SHA256-pinned models from Hugging Face (or your configured mirror); `/voice-mode/*` binds to host loopback by default | Microphone audio goes only to your connected DSH host for local ASR (no cloud ASR). Chat prompts follow your host LLM setup |
+| **network** | `edge` sends spoken reply text to Microsoft's Read Aloud service; `openai` send spoken text to your selected preset or custom endpoint; local `kokoro` synthesizes completely offline after downloading the pinned model revision; `/voice-mode/*` binds to host loopback by default | Microphone audio goes only to your connected DSH host for local ASR (no cloud ASR). Chat prompts follow your host LLM setup |
 | **fs-read / fs-write** | Reads/writes the model cache (`~/.cache/dsh-voice-mode/models/` on macOS/Linux, `%LOCALAPPDATA%\dsh-voice-mode\models\` on Windows) and `$DSH_HOME/voice-mode.settings.json` (`0600`); **never accesses workspace files** | Local machine |
-| **shell (child process)** | Runs local TTS in a dedicated `child_process.fork` worker; under Electron desktop, probes system Node.js for Kokoro; **never interpolates shell strings or user input** | Local machine |
+| **shell (child process)** | Runs local TTS in dedicated worker processes; under Electron desktop, probes system Node.js for Kokoro; **never interpolates shell strings or user input** | Local machine |
 | **env** | Reads path/runtime environment variables (`DSH_HOME`, `LOCALAPPDATA`, `PATH`, optional `DSHVM_NODE`) | Local machine |
 
 - In Voice Mode, select **Copy diagnostics** in the status bar above the chat input. To show the bar, use **Settings → Voice Mode → Display & interaction**. The snapshot includes a build hash, runtime state, selected settings, and any available stage timings. It contains no audio or transcript text. The plugin sends no telemetry.
@@ -258,10 +224,10 @@ Rules starting or ending with ASCII letters/digits match whole words only (`sina
 | Symptom | Resolution |
 | --- | --- |
 | Clicking mic shows permission denied | Allow microphone access in the browser address bar (or iOS Settings → Safari → Microphone); non-loopback origins require `HTTPS` |
-| Model download is slow or stalls | Downloads resume automatically via `.part` files; in mainland China set `modelHost` to `https://hf-mirror.com` in Settings → Advanced |
+| Model download is slow or stalls | For Qwen3-ASR, click **Prepare model** to retry. For VAD and local TTS, you can set a download mirror under **Advanced** before retrying |
 | Unsure how to trigger push-to-talk | From idle, **hold the mic button directly**; for keyboard push-to-talk, enter voice mode first and hold **`Ctrl` (bottom-left `⌃ Control` on macOS, not `⌘ Command`)** for ≥220 ms until the status bar shows recording |
-| Default Edge TTS has no audio | Edge relies on Microsoft's online service; switch to offline local `vits` / `kokoro` or a configured online preset in Settings → Read-aloud (`0.7.23` and earlier are deprecated due to an upstream handshake change — upgrade to latest) |
-| Desktop Kokoro asks for Node.js | Install Node.js `>=18` on system `PATH` (or set `DSHVM_NODE`) and restart the desktop app, or switch to `vits` / `edge` |
+| Default Edge TTS has no audio | Edge relies on Microsoft's online service; switch to offline local `kokoro` or a configured online preset in Settings → Read-aloud (`0.7.23` and earlier are deprecated due to an upstream handshake change — upgrade to latest) |
+| Desktop Kokoro asks for Node.js | Install Node.js `>=18` on system `PATH` (or set `DSHVM_NODE`) and restart the desktop app, or switch to `edge` |
 | Loudspeaker echo interrupts playback | Default `detect` switches to hold-to-interrupt when native AEC is absent; you can also set `bargeInMode` to `manual` or `interruptLevel` to `0` |
 | Wake word does not trigger | Ensure interaction mode is `toggle` (`hold` disables wake word); after each utterance or barge-in the session returns to standby — check the live standby transcript in the status bar |
 

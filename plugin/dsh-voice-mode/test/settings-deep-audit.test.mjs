@@ -15,7 +15,7 @@
  *   6. I19d：verifyPreset 不写脏 voice 字段，写预设抛错时直接判 fail 且不发 /preview；
  *   7. I19e：SecretField clear 带超时 signal、409 回退 score.set(field, '') 并清除旧 failed；
  *   8. I19f：折叠摘要区分 !headStatus（…）与 !local.ready（缺少模型）、asrReplacements===undefined
- *      视为空表不报损坏、3 个默认 true 开关在 undefined 时保持勾选、SegGroup 带 aria-label 与
+ *      视为空表不报损坏、3 个开关默认值在 undefined 时保持勾选、SegGroup 带 aria-label 与
  *      type="button"、strings.ts 修正后文案与代码一致。
  *
  * 运行：node test/settings-deep-audit.test.mjs
@@ -829,10 +829,10 @@ try {
     }
   })
 
-  // 8. I19f：折叠摘要、asrReplacements===undefined、默认 true 开关、SegGroup a11y、strings 修正
-  await test('I19f: 折叠摘要区分加载中/缺模型；undefined 纠错表非损坏；默认 true 开关与 SegGroup a11y；文案一致', async () => {
+  // 8. I19f：折叠摘要、asrReplacements===undefined、开关默认值、SegGroup a11y、strings 修正
+  await test('I19f: 折叠摘要区分加载中/缺模型；undefined 纠错表非损坏；开关默认值与 SegGroup a11y；文案一致', async () => {
     let resolveStatus = null
-    let statusJson = JSON.stringify({ tts: { engine: 'vits', local: { ready: false } } })
+    let statusJson = JSON.stringify({ tts: { engine: 'kokoro', local: { ready: false } } })
     const env = installBrowserEnv({
       fetchImpl: (url) => {
         if (String(url).includes('/models/status')) {
@@ -845,7 +845,7 @@ try {
     })
     try {
       const { VoiceSettingsCard } = await loadFreshForm()
-      const scope = makeScope({ ttsEngine: 'vits', voice: '0' }) // autoSend/senseVoice/spokenFormat/asrReplacements 均 undefined
+      const scope = makeScope({ ttsEngine: 'kokoro', voice: '0' }) // autoSend/retranscribe/spokenFormat/asrReplacements 均 undefined
       const root = reactMod.createRoot(() => reactMod.createElement(VoiceSettingsCard, { scope, defaultOpen: false }))
 
       // 状态未返回前：折叠摘要应显示「…」而非「就绪」
@@ -868,17 +868,28 @@ try {
       activateTab(root, STRINGS.zh.segInput)
       await flush()
 
-      // autoSend 在「语音输入」段；senseVoice/spokenFormat 在「高级」段（默认 true 必须勾选）
-      const checkDefaultTrue = (labelKey) => {
+      // 各开关按自己的默认值显示。
+      const checkDefault = (labelKey, expected) => {
         const cb = findAll(root.tree, (n) => n.type === 'input' && n.props.type === 'checkbox' && n.props['aria-label'] === STRINGS.zh[labelKey])[0]
         assert.ok(cb, '应找到 ' + labelKey + ' 复选框')
-        assert.equal(cb.props.checked, true, labelKey + ' 在 value 为 undefined 时必须默认勾选')
+        assert.equal(cb.props.checked, expected, labelKey + ' 在 value 为 undefined 时使用默认值')
       }
-      checkDefaultTrue('autoSendLabel')
+      checkDefault('autoSendLabel', true)
       activateTab(root, STRINGS.zh.segAdvanced)
       await flush()
-      checkDefaultTrue('senseVoiceLabel')
-      checkDefaultTrue('spokenFormatLabel')
+      checkDefault('retranscribeLabel', false)
+      checkDefault('spokenFormatLabel', true)
+
+      const asrGroup = findAll(root.tree, (n) => n.props?.role === 'group' && n.props['aria-label'] === STRINGS.zh.asrModelLabel)[0]
+      assert.deepEqual(findAll(asrGroup, (n) => n.type === 'button').map(textOf), [
+        STRINGS.zh.asrQwen, STRINGS.zh.asrQwenLarge,
+      ])
+      const [smallAsr, largeAsr] = findAll(asrGroup, (n) => n.type === 'button')
+      assert.equal(largeAsr.props['aria-pressed'], true)
+      smallAsr.props.onClick()
+      await flush()
+      assert.deepEqual(scope.calls.at(-1), ['asrModel', 'qwen3-asr'])
+      assert.equal(scope.calls.some(([key]) => key === 'retranscribe'), false)
 
       // asrReplacements === undefined 不得误报损坏且添加按钮可用
       assert.equal(textOf(root.tree).includes(STRINGS.zh.replUnreadable), false, 'undefined 纠错表不得误报为损坏')
@@ -889,6 +900,15 @@ try {
       // 2026-11-20 面板重构：SegGroup 位于「朗读」段（条件渲染，需切回该段）
       activateTab(root, STRINGS.zh.segReadAloud)
       await flush()
+      const buttonsIn = (label) => findAll(findAll(root.tree, (n) => n.props?.['aria-label'] === label && n.props.role === 'group')[0], (n) => n.type === 'button')
+      const categories = buttonsIn(STRINGS.zh.ttsEngineLabel)
+      assert.deepEqual(categories.map(textOf), [STRINGS.zh.engineLocal, STRINGS.zh.engineEdge, STRINGS.zh.engineOpenai])
+      categories[1].props.onClick()
+      await flush()
+      assert.deepEqual(scope.calls.slice(-2), [['ttsEngine', 'edge'], ['voice', 'zh-CN-XiaoxiaoNeural']])
+      buttonsIn(STRINGS.zh.ttsEngineLabel)[0].props.onClick()
+      await flush()
+      assert.deepEqual(scope.calls.slice(-2), [['ttsEngine', 'kokoro'], ['voice', 'zf_xiaobei']])
       const segGroups = findAll(root.tree, (n) => n.props?.role === 'group')
       assert.ok(segGroups.length >= 2, '应渲染多个 SegGroup')
       for (const g of segGroups) {
@@ -900,8 +920,8 @@ try {
       // strings.ts 文案与代码一致
       assert.ok(STRINGS.zh.holdTrimmedNotice.includes('48'), 'zh.holdTrimmedNotice 应反映 3MB ≈ 48 秒')
       assert.ok(STRINGS.en.holdTrimmedNotice.includes('48'), 'en.holdTrimmedNotice 应反映 3MB ≈ 48s')
-      assert.ok(/openai/i.test(STRINGS.zh.dataFlowHint) && /mimo/i.test(STRINGS.zh.dataFlowHint), 'zh.dataFlowHint 应涵盖 openai 与 mimo')
-      assert.ok(/openai/i.test(STRINGS.en.dataFlowHint) && /mimo/i.test(STRINGS.en.dataFlowHint), 'en.dataFlowHint 应涵盖 openai 与 mimo')
+      assert.ok(/openai/i.test(STRINGS.zh.dataFlowHint) && /kokoro/i.test(STRINGS.zh.dataFlowHint), 'zh.dataFlowHint 应涵盖 OpenAI 与 Kokoro')
+      assert.ok(/openai/i.test(STRINGS.en.dataFlowHint) && /kokoro/i.test(STRINGS.en.dataFlowHint), 'en.dataFlowHint 应涵盖 OpenAI 与 Kokoro')
 
       root.unmount()
     } finally {

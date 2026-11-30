@@ -212,7 +212,7 @@ else
   echo "   （跳过客户端冒烟：playwright-core 未安装）"
 fi
 
-# DSHVM_VOICE_CHAIN=1：语音全链路冒烟（真实语音→采集→/asr→识别；需本机已缓存 VITS/zipformer 模型）。
+# DSHVM_VOICE_CHAIN=1：语音全链路冒烟（真实语音→采集→/asr→识别；需 Apple 芯片 Mac 和供麦克风模拟使用的本地 VITS 夹具模型）。
 #   与 DSHVM_ELECTRON 同设时改在桌面端外壳里跑（xvfb-run）。
 if [ -n "${DSHVM_VOICE_CHAIN:-}" ]; then
   echo "== 语音全链路冒烟（真实语音→识别）=="
@@ -239,10 +239,10 @@ elif [ -n "${DSHVM_ELECTRON:-}" ]; then
   fi
 fi
 
-# DSHVM_TTS_SMOKE=1：朗读引擎冒烟（vits/kokoro 真实合成；需本机已缓存模型，否则首次合成会下载）。
+# DSHVM_TTS_SMOKE=1：朗读引擎冒烟（本地模型真实合成；需本机已缓存模型，否则首次合成会下载）。
 # 宿主是 Electron（DSHVM_HOST_CMD 含 electron）时自动按桌面端语义断言 Kokoro。
 if [ -n "${DSHVM_TTS_SMOKE:-}" ]; then
-  echo "== 朗读引擎冒烟（vits / kokoro）=="
+  echo "== 朗读引擎冒烟（Kokoro FP32）=="
   EL_FLAG=""; case "${DSHVM_HOST_CMD:-}" in *[Ee]lectron*) EL_FLAG="--electron" ;; esac
   node scripts/smoke-tts-engines.mjs "$URL" $EL_FLAG || fail=1
 fi

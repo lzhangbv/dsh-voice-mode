@@ -17,8 +17,7 @@ import * as React from 'react'
 import { useEffect, useRef, useState } from 'react'
 import { t as tr, useLang, activeLocale, type TKey } from './i18n.ts'
 import { errorText } from './error-text.ts'
-import { edgeAllOptions, edgeCommonOptions, hostOptions, kokoroOptions, vitsOptions, voiceLangHint, type EdgeRawVoice } from './voice-labels.ts'
-import { MIMO_VOICES } from './voice-catalog.ts'
+import { edgeAllOptions, edgeCommonOptions, hostOptions, kokoroOptions, voiceLangHint, type EdgeRawVoice } from './voice-labels.ts'
 
 /** 预设音色短标签：硅基 `模型:说话人` 只显示说话人名；OpenAI 原生名原样显示。 */
 function presetVoiceLabel(full: string): string {
@@ -26,12 +25,12 @@ function presetVoiceLabel(full: string): string {
   return i >= 0 ? full.slice(i + 1) || full : full
 }
 import { getRuntimeBoot } from './runtime-boot.ts'
-import { asTtsEngineKind, isCloudEngine, isThirdPartyEngine, TTS_ENGINE_KINDS, type TtsEngineKind } from './engine-kind.ts'
+import { asTtsEngineKind, isCloudEngine, isLocalEngine, isThirdPartyEngine, type TtsEngineKind } from './engine-kind.ts'
 import { resolvePresetVoice } from './voice-resolution.ts'
 import { computePendingFields } from './effective-pending.ts'
 import { REPLACEMENTS_MAX_PAYLOAD_BYTES, replacementsPayloadBytes } from './asr-replacements.ts'
 import { formatShortcutForDisplay } from './mic-gesture.ts'
-import { AUTO_SEND_DELAY, DEFAULT_SILENCE_MS, DEFAULT_TTS_ENGINE, DEFAULT_EDGE_VOICE, DEFAULT_KOKORO_MODEL } from './voice-defaults.ts'
+import { AUTO_SEND_DELAY, DEFAULT_SILENCE_MS, DEFAULT_TTS_ENGINE, DEFAULT_EDGE_VOICE, DEFAULT_KOKORO_VOICE, ASR_MODELS, DEFAULT_ASR_MODEL, isAsrModel, type AsrModel } from './voice-defaults.ts'
 
 const IS_MAC_UI = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '')
 
@@ -295,15 +294,11 @@ function CheckRow({
 }
 
 /** 各引擎切换时的默认音色（语义不同，切换引擎时自动重置）。 */
-const ENGINE_DEFAULT_VOICE: Record<string, string> = {
-  // 与 host 侧引擎 defaultVoice 对齐（VITS suyingxue / Kokoro zf_xiaobei），
-  // 避免「config 直连」与「面板切引擎」落到不同默认音色。
-  vits: 'suyingxue',
-  kokoro: 'zf_xiaobei',
+const ENGINE_DEFAULT_VOICE: Record<TtsEngineKind, string> = {
+  kokoro: DEFAULT_KOKORO_VOICE,
   edge: DEFAULT_EDGE_VOICE,
   // 空 = 用配置里的 openaiTts.voice（服务端音色名各家不同，没有通用默认）。
   openai: '',
-  mimo: 'mimo_default',
 }
 
 /**
@@ -2114,13 +2109,18 @@ function Row({ name, desc, children }: { name: string; desc: string; children: R
 }
 
 /** Issue #15 批 6：「下次进入语音模式生效」的字段清单（§2.D 实测语义：其余字段或即时
- *  热生效——ttsEngine/kokoroModel/voice/rate，或懒重建——senseITN/senseVoice，或段级
+ *  热生效——ttsEngine/voice/rate，或下一次定稿——retranscribe，或段级
  *  ——silenceMs，均不在此列）。
  *  R1 I-1：每个字段都必须有 fmt——裸 String() 回落会把内部值（0/1/2、detect、1）直出到
  *  中文界面（「交互模式（当前生效 toggle）」「字幕字号（当前生效 1）」）。fmt 一律映射到
  *  词典现有键（tr），单位也走词典（M-1：unitMs/unitMin/unitDb），不出现硬编码英文单位。 */
+const ASR_MODEL_LABELS: Record<AsrModel, () => string> = {
+  'qwen3-asr': () => tr('asrQwen'),
+  'qwen3-asr-1.7b': () => tr('asrQwenLarge'),
+}
 /** 字段 → 展示值（文案一律走 tr，故留在 UI 层；字段清单与判定在 effective-pending.ts）。 */
 const NEXT_ENTRY_FMT: Record<string, (v: unknown) => string> = {
+  asrModel: (v) => ASR_MODEL_LABELS[isAsrModel(v) ? v : DEFAULT_ASR_MODEL](),
   interruptLevel: (v) => tr(v === 1 ? 'sev1' : v === 2 ? 'sev2' : 'sev0'),
   bargeInMode: (v) => tr(v === 'auto' ? 'bargeInAuto' : v === 'manual' ? 'bargeInManual' : 'bargeInDetect'),
   echoGateDb: (v) => `${v} ${tr('unitDb')}`,
@@ -2271,13 +2271,15 @@ function SegGroup({
   value,
   options,
   onSelect,
+  select,
 }: {
   score: ScopeController
   field: string
   value: unknown
-  options: Array<{ v: number | string; label: string }>
+  options: Array<{ v: number | string; label: string; disabled?: boolean }>
   /** 选中且写入成功后回调（用于联动其它字段，如切换引擎时重置音色；首写失败时不误改下游字段）。 */
   onSelect?: (v: number | string) => void
+  select?: (v: number | string) => unknown
 }): React.ReactElement {
   return (
     <span role="group" aria-label={tr(`${field}Label` as TKey)} style={setSeg}>
@@ -2286,9 +2288,10 @@ function SegGroup({
           key={String(o.v)}
           type="button"
           style={setSegBtn(value === o.v)}
+          disabled={o.disabled}
           aria-pressed={value === o.v}
           onClick={() => {
-            void Promise.resolve(score.set(field, o.v)).then((ok) => {
+            void Promise.resolve(select ? select(o.v) : score.set(field, o.v)).then((ok) => {
               if (ok !== false) onSelect?.(o.v)
             })
           }}
@@ -2301,10 +2304,11 @@ function SegGroup({
 }
 
 /** 模型状态载荷（/voice-mode/models/status 返回）。 */
+type QwenStatusPayload = { state: 'unsupported' | 'missing-uv' | 'idle' | 'loading' | 'ready' | 'error' }
 interface ModelsStatusPayload {
-  asr: { repo: string; ready: boolean; files: Array<{ name: string; exists: boolean; size: number }>; failLatchMs: number }
+  qwen?: QwenStatusPayload
+  qwenModels?: Record<AsrModel, QwenStatusPayload>
   vad: { repo: string; ready: boolean; size: number; failLatchMs: number }
-  sense: { repo: string; ready: boolean; size: number; failLatchMs: number; enabled: boolean }
   tts: {
     engine: TtsEngineKind
     ready: boolean
@@ -2327,11 +2331,9 @@ interface ModelsStatusPayload {
  * 键名间接引用会被判零引用（2026-11-19 CI 实证两次）。
  */
 const ENGINE_NAME: Record<TtsEngineKind, () => string> = {
-  vits: () => tr('engineVits'),
   kokoro: () => tr('engineKokoro'),
   edge: () => tr('engineEdge'),
   openai: () => tr('engineOpenai'),
-  mimo: () => tr('engineMimo'),
 }
 
 /** 引擎徽标：edge=官方免费云通道 / 第三方托管 / 本地。 */
@@ -2343,7 +2345,6 @@ function engineBadge(engine: TtsEngineKind): string {
 
 /** 云端引擎「不可用」文案：先按配置缺失给出可行动提示，再区分第三方/内置。 */
 function engineDownText(errorCode: string | undefined, engine: TtsEngineKind): string {
-  if (errorCode === 'mimo_not_configured') return tr('errMimoKeyMissing')
   if (errorCode === 'openai_not_configured') return tr('errOpenaiConfigMissing')
   if (isThirdPartyEngine(engine)) return tr('engineRemoteDown')
   return tr('engineError')
@@ -2362,7 +2363,7 @@ function EngineStatusInline({ onSwitchLocal }: { onSwitchLocal?: () => void }): 
   const [actError, setActError] = useState<string | null>(null)
   const tts = st?.tts
   if (!tts) return <></>
-  const engineName = ENGINE_NAME[tts.engine]()
+  const engineName = ENGINE_NAME[asTtsEngineKind(tts.engine)]()
   const isLocal = !!tts.local
   // 就绪以「本地模型文件是否已下载」为准：切换引擎不动本地文件，
   // 故一次下载后（只要不点「删除」）跨引擎始终保持就绪（用户契约）。
@@ -2407,7 +2408,7 @@ function EngineStatusInline({ onSwitchLocal }: { onSwitchLocal?: () => void }): 
   return (
     <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, padding: '2px 0 10px' }}>
       <span style={{ fontSize: 12, color: t.term }}>{engineName}</span>
-      {/* P1-UX 数据流向标签：识别本地恒真(zipformer2+SenseVoice);只有 TTS 区分云/本 */}
+      {/* 识别始终在宿主本地运行，朗读由所选引擎决定。 */}
       <span
         title={tr('dataFlowHint')}
         style={{
@@ -2467,13 +2468,11 @@ function EngineStatusInline({ onSwitchLocal }: { onSwitchLocal?: () => void }): 
               ? tr('errApiKeyMissingHint')
               : tts.errorCode === 'kokoro_needs_node'
               ? tr('errKokoroNeedsNode')
-              : tts.errorCode === 'mimo_not_configured'
-                ? tr('errMimoKeyMissing')
-                : tts.errorCode === 'openai_not_configured'
-                  ? tr('errOpenaiConfigMissing')
-                  : isThirdPartyEngine(tts.engine)
-                    ? tr('errRemoteTts')
-                    : tr('engineError')}
+              : tts.errorCode === 'openai_not_configured'
+                ? tr('errOpenaiConfigMissing')
+                : isThirdPartyEngine(tts.engine)
+                  ? tr('errRemoteTts')
+                  : engineDownText(tts.errorCode, tts.engine)}
           </span>
           {/* P1-2「可见错误 + 一键切换」：错误就地提供逃生口，不必再滚到引擎选择器。 */}
           {!isLocal && onSwitchLocal ? (
@@ -2501,6 +2500,51 @@ function EngineStatusInline({ onSwitchLocal }: { onSwitchLocal?: () => void }): 
 }
 
 /** 设置面板「语音模型」实时状态：共享 3s 轮询快照 + 重试按钮。 */
+function QwenModelStatus({ model }: { model: AsrModel }): React.ReactElement | null {
+  const snapshot = useModelsStatus()
+  const [starting, setStarting] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const state = snapshot?.qwenModels?.[model]?.state ?? (model === 'qwen3-asr' ? snapshot?.qwen?.state : undefined)
+  if (!state) return null
+  const messages = {
+    unsupported: tr('qwenUnsupported'),
+    'missing-uv': tr('qwenNeedsUv'),
+    idle: tr('qwenIdle'),
+    loading: tr('qwenLoading'),
+    ready: tr('modelsReady'),
+    error: tr('qwenFailed'),
+  }
+  const prepare = async (): Promise<void> => {
+    setStarting(true)
+    setFailed(false)
+    try {
+      const res = await fetch(location.origin + BASE_PATH + '/models/retry', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ kind: 'qwen', model }),
+        signal: AbortSignal.timeout(8000),
+      })
+      const result = res.ok && (await res.json() as { ok?: boolean }).ok
+      setFailed(!result)
+      await pollModelsStatusOnce()
+    } catch {
+      setFailed(true)
+    } finally {
+      setStarting(false)
+    }
+  }
+  return (
+    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, fontSize: 12, color: t.term }}>
+      <span role="status">{failed && state !== 'ready' && state !== 'loading' ? tr('qwenFailed') : messages[state]}</span>
+      {state === 'idle' || state === 'error' ? (
+        <button type="button" style={setSegBtn(false)} onClick={() => void prepare()} disabled={starting}>
+          {starting ? tr('modelsRetrying') : tr('qwenPrepare')}
+        </button>
+      ) : null}
+    </div>
+  )
+}
+
 function ModelStatusView(): React.ReactElement {
   const st = useModelsStatus()
   const [retrying, setRetrying] = useState<string | null>(null)
@@ -2589,24 +2633,7 @@ function ModelStatusView(): React.ReactElement {
           <span style={{ fontSize: 12, color: t.term }}>{st.progress.file} {st.progress.percent}%</span>
         )}
       </div>
-      {mkRow(
-        tr('modelStreamingAsr'),
-        { ready: !!st?.asr?.ready, size: st?.asr?.files?.reduce((a, f) => a + f.size, 0) ?? 0, failLatchMs: st?.asr?.failLatchMs ?? 0 },
-        'asr',
-        anyDownloading ? st.progress : null,
-      )}
       {mkRow(tr('modelVad'), { ready: !!st?.vad?.ready, size: st?.vad?.size ?? 0, failLatchMs: st?.vad?.failLatchMs ?? 0 }, 'vad', anyDownloading ? st.progress : null)}
-      {mkRow(
-        tr('modelSense'),
-        {
-          ready: !!st?.sense?.ready,
-          size: st?.sense?.size ?? 0,
-          failLatchMs: st?.sense?.enabled ? (st?.sense?.failLatchMs ?? 0) : 0,
-          disabledText: st?.sense?.enabled ? undefined : tr('modelsDisabled'),
-        },
-        'sense',
-        anyDownloading ? st.progress : null,
-      )}
       {actionError ? (
         <div role="status" aria-live="polite" style={{ fontSize: 12, color: 'var(--dsw-alias-state-error-primary)', lineHeight: '18px', padding: '2px 0' }}>
           {actionError}
@@ -2642,10 +2669,9 @@ export function VoiceSettingsCard({
   // 密钥是否已配置（GET /settings 只回 has* 布尔，永不回传密钥本身）。
   const [secretKeys, setSecretKeys] = useState<{
     openaiApiKey: boolean
-    mimoApiKey: boolean
     openaiApiKeys: Record<string, boolean>
-    fromConfig: { openaiApiKey: boolean; mimoApiKey: boolean; openaiApiKeys: Record<string, boolean> }
-}>({ openaiApiKey: false, mimoApiKey: false, openaiApiKeys: {}, fromConfig: { openaiApiKey: false, mimoApiKey: false, openaiApiKeys: {} } })
+    fromConfig: { openaiApiKey: boolean; openaiApiKeys: Record<string, boolean> }
+}>({ openaiApiKey: false, openaiApiKeys: {}, fromConfig: { openaiApiKey: false, openaiApiKeys: {} } })
   /** 只收布尔表：GET 永不回 key 明文；非对象/数组直接丢弃（防旧宿主形状漂移）。 */
   const boolMap = (v: unknown): Record<string, boolean> => {
     if (v === null || typeof v !== 'object' || Array.isArray(v)) return {}
@@ -2658,8 +2684,8 @@ export function VoiceSettingsCard({
       .then((res) =>
         res.ok
           ? (res.json() as Promise<{
-              keys?: { openaiApiKey?: boolean; mimoApiKey?: boolean; openaiApiKeys?: Record<string, boolean> }
-              keysFromConfig?: { openaiApiKey?: boolean; mimoApiKey?: boolean; openaiApiKeys?: Record<string, boolean> }
+              keys?: { openaiApiKey?: boolean; openaiApiKeys?: Record<string, boolean> }
+              keysFromConfig?: { openaiApiKey?: boolean; openaiApiKeys?: Record<string, boolean> }
             }>)
           : null,
       )
@@ -2667,11 +2693,9 @@ export function VoiceSettingsCard({
         if (data?.keys) {
           setSecretKeys({
             openaiApiKey: Boolean(data.keys.openaiApiKey),
-            mimoApiKey: Boolean(data.keys.mimoApiKey),
             openaiApiKeys: boolMap(data.keys.openaiApiKeys),
             fromConfig: {
               openaiApiKey: Boolean(data.keysFromConfig?.openaiApiKey),
-              mimoApiKey: Boolean(data.keysFromConfig?.mimoApiKey),
               openaiApiKeys: boolMap(data.keysFromConfig?.openaiApiKeys),
             },
           })
@@ -2696,7 +2720,7 @@ export function VoiceSettingsCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value.ttsEngine])
   // 朗读引擎（设置项，即时生效）：决定音色列表与试听行为。
-  // 引擎种类来自单一真源（engine-kind.ts）；未知值按 vits 处理（与 host 侧 asTtsEngineKind 一致）。
+  // 引擎种类来自单一真源（engine-kind.ts）；未知值按 Kokoro 处理（与 host 侧 asTtsEngineKind 一致）。
   const engine = asTtsEngineKind(value.ttsEngine ?? DEFAULT_TTS_ENGINE)
   // Edge 全量音色：选 Edge 时从 /voices 拉取（几百个），失败回退常用 14 个。存原始数据，标签在渲染时按当前语言生成。
   const [edgeRaw, setEdgeRaw] = useState<EdgeRawVoice[] | null>(null)
@@ -2717,7 +2741,7 @@ export function VoiceSettingsCard({
   // 刷新，src/runtime-boot.ts）。saved（设置 scope）≠ runtimeBoot 的「下次进入」字段在卡片
   // 顶部列出并显示当前生效值——设置生效反馈（问题⑧）。渲染时直读（scope 变化即重渲染；
   // 审查 I-1：不能拉 host /config 自比——那与 saved 同源，稳态永相等）。
-  // 2026-11-20 Q1 级联：先选服务再选音色——openai 取所选预设的 voices 表，mimo 取内置表；
+  // 2026-11-20 Q1 级联：先选服务再选音色——openai 取所选预设的 voices 表；
   // 预设表拉取失败/无 voices（旧宿主）时回落 [] + 自定义手输（与改造前一致，不把路堵死）。
   const presetVoiceList: string[] =
     engine === 'openai' && typeof value.openaiPreset === 'string' && value.openaiPreset
@@ -2728,13 +2752,9 @@ export function VoiceSettingsCard({
       ? edgeRaw
         ? edgeAllOptions(edgeRaw, activeLocale())
         : edgeCommonOptions()
-      : engine === 'kokoro'
-        ? kokoroOptions()
-        : engine === 'openai'
-          ? presetVoiceList.map((v) => ({ v, label: presetVoiceLabel(v) }))
-          : engine === 'mimo'
-            ? [...MIMO_VOICES].map((v) => ({ v, label: v }))
-            : vitsOptions()
+      : engine === 'openai'
+        ? presetVoiceList.map((v) => ({ v, label: presetVoiceLabel(v) }))
+        : kokoroOptions()
   /** 切预设的原子联动：首写成功后再决定是否清空不在新预设表里的旧音色（首写失败绝不误清音色）。 */
   const switchPreset = (next: string): void => {
     const list = hostPresets?.[next]?.voices
@@ -2744,10 +2764,11 @@ export function VoiceSettingsCard({
       if (Array.isArray(list) && cur !== '' && !list.includes(cur)) void scope.set('voice', '')
     })
   }
-  const switchToLocalKokoro = (): void => {
-    void Promise.resolve(scope.set('ttsEngine', 'kokoro')).then((ok) => {
-      if (ok !== false) void scope.set('voice', ENGINE_DEFAULT_VOICE['kokoro'] ?? 'zf_xiaobei')
-    })
+  const localEngine = isLocalEngine(engine)
+  const switchTtsEngine = async (next: TtsEngineKind): Promise<void> => {
+    if (next === engine) return
+    const ok = await scope.set('ttsEngine', next)
+    if (ok !== false) await scope.set('voice', ENGINE_DEFAULT_VOICE[next])
   }
   const curPresetId = typeof value.openaiPreset === 'string' ? value.openaiPreset : ''
   const isKnownOpenaiPreset =
@@ -2964,39 +2985,15 @@ export function VoiceSettingsCard({
                   <SegGroup
                     score={scope}
                     field="ttsEngine"
-                    value={engine}
-                    options={TTS_ENGINE_KINDS.map((k) => ({ v: k, label: ENGINE_NAME[k]() }))}
-                    onSelect={(v) => {
-                      if (v !== engine) {
-                        void scope.set('voice', ENGINE_DEFAULT_VOICE[String(v)] ?? 'zh-CN-XiaoxiaoNeural')
-                      }
-                    }}
+                    value={localEngine ? 'local' : engine}
+                    options={[
+                      { v: 'local', label: tr('engineLocal') },
+                      { v: 'edge', label: ENGINE_NAME.edge() },
+                      { v: 'openai', label: ENGINE_NAME.openai() },
+                    ]}
+                    select={(v) => switchTtsEngine(v === 'local' ? 'kokoro' : asTtsEngineKind(v))}
                   />
                 </Row>
-                {engine === 'kokoro' && (
-                  <Row name="kokoroModel" desc={tr('descKokoroModel')}>
-                    <SegGroup
-                      score={scope}
-                      field="kokoroModel"
-                      value={value.kokoroModel ?? DEFAULT_KOKORO_MODEL}
-                      options={[
-                        { v: 'int8', label: tr('kokoroModelInt8') },
-                        { v: 'fp32', label: tr('kokoroModelFp32') },
-                      ]}
-                    />
-                  </Row>
-                )}
-                {engine === 'mimo' && (
-                  <Row name="mimoApiKey" desc={tr('descMimoApiKey')}>
-                    <SecretField
-                      score={scope}
-                      field="mimoApiKey"
-                      saved={secretKeys.mimoApiKey}
-                      configOnly={secretKeys.fromConfig.mimoApiKey}
-                      onChanged={refreshSecretKeys}
-                    />
-                  </Row>
-                )}
                 {engine === 'openai' && (
                   <>
                     <Row name="openaiPreset" desc={`${tr('descOpenaiPreset')} ${tr('presetKeyNote')}`}>
@@ -3084,13 +3081,9 @@ export function VoiceSettingsCard({
                   desc={
                     (engine === 'edge'
                       ? tr('descVoice')
-                      : engine === 'kokoro'
-                        ? tr('descVoiceKokoro')
-                        : engine === 'openai'
-                          ? tr('descVoiceOpenai')
-                          : engine === 'mimo'
-                            ? tr('descVoiceMimo')
-                            : tr('descVoiceLocal')) +
+                      : engine === 'openai'
+                        ? tr('descVoiceOpenai')
+                        : tr('descVoiceKokoro')) +
                     voiceLangHint(engine, String(value.voice ?? ''))
                   }
                 >
@@ -3132,12 +3125,12 @@ export function VoiceSettingsCard({
                     minWidth: 0,
                   }}
                 >
-                  <EngineStatusInline onSwitchLocal={switchToLocalKokoro} />
+                  <EngineStatusInline onSwitchLocal={() => void switchTtsEngine('kokoro')} />
                   <SelfTestSection
                     voice={effectiveVoice() || ENGINE_DEFAULT_VOICE[engine] || ''}
                     rate={Number(value.rate ?? 1.1)}
                     engine={engine}
-                    onSwitchLocal={switchToLocalKokoro}
+                    onSwitchLocal={() => void switchTtsEngine('kokoro')}
                   />
                 </div>
               </div>
@@ -3189,11 +3182,21 @@ export function VoiceSettingsCard({
             {tab === 'advanced' ? (
               <div role="tabpanel" aria-label={tr('segAdvanced')}>
                 <GroupTitle first>{tr('secRecognition')}</GroupTitle>
-                <Row name="senseVoice" desc={tr('descSenseVoice')}>
-                  <CheckRow field="senseVoice" checked={value.senseVoice !== false} score={scope} />
+                <Row name="asrModel" desc={tr('descAsrModel')}>
+                  <SegGroup
+                    field="asrModel"
+                    score={scope}
+                    value={value.asrModel ?? DEFAULT_ASR_MODEL}
+                    options={ASR_MODELS.map((model) => ({
+                      v: model,
+                      label: ASR_MODEL_LABELS[model](),
+                      disabled: headStatus?.qwen?.state === 'unsupported',
+                    }))}
+                  />
+                  <QwenModelStatus key={String(value.asrModel)} model={isAsrModel(value.asrModel) ? value.asrModel : DEFAULT_ASR_MODEL} />
                 </Row>
-                <Row name="senseITN" desc={tr('descSenseITN')}>
-                  <CheckRow field="senseITN" checked={value.senseITN !== false} score={scope} />
+                <Row name="retranscribe" desc={tr('descRetranscribe')}>
+                  <CheckRow field="retranscribe" checked={value.retranscribe === true} score={scope} />
                 </Row>
                 <Row name="spokenFormat" desc={tr('descSpokenFormat')}>
                   <CheckRow field="spokenFormat" checked={value.spokenFormat !== false} score={scope} />

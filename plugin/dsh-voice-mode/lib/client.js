@@ -116,34 +116,7 @@ function redactSecrets(text) {
   return out;
 }
 
-// node_modules/.pnpm/@voice-mode+core@file+vendor+voice-mode-core-0.1.0.tgz/node_modules/@voice-mode/core/dist/engine-kind.js
-var CLOUD_TTS_ENGINE_KINDS = ["openai-compat", "mimo"];
-function isCloudTtsEngine(value) {
-  return CLOUD_TTS_ENGINE_KINDS.includes(value);
-}
-function isThirdPartyTtsEngine(value) {
-  return value === "openai-compat" || value === "mimo";
-}
-
 // node_modules/.pnpm/@voice-mode+core@file+vendor+voice-mode-core-0.1.0.tgz/node_modules/@voice-mode/core/dist/voice-catalog.js
-var MIMO_VOICES = [
-  "mimo_default",
-  "\u51B0\u7CD6",
-  "\u8309\u8389",
-  "\u82CF\u6253",
-  "\u767D\u6866",
-  "Mia",
-  "Chloe",
-  "Milo",
-  "Dean"
-];
-var VITS_SPEAKERS = [
-  { name: "suyingxue", sid: 0, zh: "\u7D20\u6620\u96EA", en: "Su Yingxue", gender: "F" },
-  { name: "gunian", sid: 1, zh: "\u987E\u5FF5", en: "Gu Nian", gender: "M" },
-  { name: "fushiyu", sid: 2, zh: "\u5085\u65AF\u9047", en: "Fu Siyu", gender: "F" },
-  { name: "bingjiao", sid: 3, zh: "\u51B0\u5A07", en: "Bing Jiao", gender: "M" },
-  { name: "bazong", sid: 4, zh: "\u9738\u603B", en: "Ba Zong", gender: "M" }
-];
 var KOKORO_F0 = [
   224,
   189,
@@ -1215,7 +1188,7 @@ function createAsrEngine(config, sessionId) {
         try {
           res = await fetch(asrUrl(true, off, epochSnapshot), {
             signal: AbortSignal.timeout(25e3),
-            // Issue #15 批 4：对齐 host SenseVoice race 上限 20s（asr-host.ts:598-606）——原 10s 必触发一次空转重试
+            // 宿主定稿预算 20s，留出网络余量。
             method: "POST",
             headers: { "content-type": "application/octet-stream" },
             body
@@ -1240,7 +1213,7 @@ function createAsrEngine(config, sessionId) {
                 resolve2(
                   await fetch(asrUrl(true, off, epochSnapshot), {
                     signal: AbortSignal.timeout(25e3),
-                    // Issue #15 批 4：对齐 host SenseVoice race 上限 20s（asr-host.ts:598-606）——原 10s 必触发一次空转重试
+                    // 宿主定稿预算 20s，留出网络余量。
                     method: "POST",
                     headers: { "content-type": "application/octet-stream" },
                     body
@@ -1283,7 +1256,7 @@ function createAsrEngine(config, sessionId) {
             try {
               res = await fetch(asrUrl(true, 0, epochSnapshot), {
                 signal: AbortSignal.timeout(25e3),
-                // Issue #15 批 4：对齐 host SenseVoice race 上限 20s（asr-host.ts:598-606）——原 10s 必触发一次空转重试
+                // 宿主定稿预算 20s，留出网络余量。
                 method: "POST",
                 headers: { "content-type": "application/octet-stream" },
                 body: sliceChunks(recoverySegment, 0).buffer
@@ -2258,7 +2231,7 @@ var ERROR_I18N_KEY = {
   preview_text: "previewText",
   preview_auth: "previewAuth",
   preview_unknown: "previewCheck",
-  sense_degraded: "senseDegradedNotice",
+  retranscribe_failed: "retranscribeFallbackNotice",
   internal: "errInternal"
 };
 var isHostErrorCode = (v) => typeof v === "string" && Object.prototype.hasOwnProperty.call(ERROR_I18N_KEY, v);
@@ -2271,7 +2244,7 @@ var zh = {
   stateVoiceMode: "\u8BED\u97F3\u6A21\u5F0F",
   ttsNoticeFail: "\u6717\u8BFB\u8FDE\u63A5\u5931\u8D25\uFF1A\u6B63\u5728\u91CD\u8BD5\u2026",
   ttsSkipNotice: "\u6709\u4E00\u53E5\u6717\u8BFB\u5931\u8D25\uFF0C\u5DF2\u8DF3\u8FC7\uFF08\u53EF\u91CD\u53D1\u8FD9\u6761\u6D88\u606F\uFF09",
-  ttsUnavailableNotice: "\u6717\u8BFB\u8FDE\u7EED\u5931\u8D25\uFF1A\u4E91\u7AEF\u6717\u8BFB\u6682\u4E0D\u53EF\u7528\u3002\u53EF\u7A0D\u540E\u518D\u8BD5\uFF0C\u6216\u5728\u8BBE\u7F6E\u91CC\u628A\u6717\u8BFB\u5F15\u64CE\u5207\u6362\u4E3A\u672C\u5730 VITS / Kokoro",
+  ttsUnavailableNotice: "\u6717\u8BFB\u8FDE\u7EED\u5931\u8D25\uFF1A\u4E91\u7AEF\u6717\u8BFB\u6682\u4E0D\u53EF\u7528\u3002\u53EF\u7A0D\u540E\u518D\u8BD5\uFF0C\u6216\u5728\u8BBE\u7F6E\u91CC\u628A\u6717\u8BFB\u5F15\u64CE\u5207\u6362\u4E3A\u672C\u5730\u6A21\u578B",
   ttsProbeFail: "\u6717\u8BFB\u5F15\u64CE\u81EA\u68C0\u672A\u901A\u8FC7\uFF1A\u53EF\u80FD\u662F\u4E91\u7AEF\u63A5\u53E3\u53D8\u5316\u6216\u7F51\u7EDC\u95EE\u9898\u3002\u53EF\u5728\u8BBE\u7F6E\u91CC\u5207\u6362\u672C\u5730/\u5176\u5B83\u5F15\u64CE\uFF0C\u518D\u70B9\u300C\u81EA\u6D4B\u300D\u786E\u8BA4",
   enterFail: "\u8FDB\u5165\u8BED\u97F3\u6A21\u5F0F\u5931\u8D25",
   disabled: "\u8BED\u97F3\u6A21\u5F0F\u5DF2\u7981\u7528\uFF08\u63D2\u4EF6 enabled=false\uFF09",
@@ -2323,7 +2296,7 @@ var zh = {
   holdTrimmedNotice: "\u6309\u4F4F\u8BF4\u8BDD\u8D85\u8FC7\u7EA6 48 \u79D2\uFF1A\u53EA\u8BC6\u522B\u4E86\u6700\u540E\u4E00\u6BB5\uFF08\u524D\u9762\u7684\u97F3\u9891\u5DF2\u4E22\u5F03\uFF09",
   utteranceTooLong: "\u8FD9\u6B21\u8BF4\u8BDD\u592A\u957F\uFF08\u8D85\u8FC7\u5355\u6B21\u4E0A\u9650\uFF0C\u7EA6 1 \u5206\u949F\uFF09\uFF1A\u5DF2\u8DF3\u8FC7\uFF0C\u8BF7\u5206\u6BB5\u518D\u8BF4\u4E00\u6B21",
   interruptedNotice: "\u5DF2\u6253\u65AD\u6717\u8BFB\uFF0C\u7B49\u4F60\u7EE7\u7EED\u8BF4",
-  senseDegradedNotice: "\u5B9A\u7A3F\u6A21\u578B\u52A0\u8F7D\u5931\u8D25\uFF0C\u5DF2\u4E34\u65F6\u964D\u7EA7\u4E3A\u5907\u7528\u8BC6\u522B\uFF08\u51C6\u786E\u7387\u53EF\u80FD\u7565\u964D\uFF09",
+  retranscribeFallbackNotice: "\u4E8C\u6B21\u8BC6\u522B\u5931\u8D25\uFF0C\u5DF2\u91C7\u7528\u6D41\u5F0F\u8BC6\u522B\u7ED3\u679C\u3002",
   partialFail: "\u5B9E\u65F6\u5B57\u5E55\u6682\u65F6\u4E0D\u53EF\u7528\uFF08\u8BC6\u522B\u901A\u9053\u5F02\u5E38\uFF0C\u91CD\u8BD5\u4E2D\uFF09",
   detectFail: "\u6253\u65AD\u68C0\u6D4B\u6682\u65F6\u4E0D\u53EF\u7528\uFF08\u68C0\u6D4B\u901A\u9053\u5F02\u5E38\uFF0C\u91CD\u8BD5\u4E2D\uFF09",
   sseReconnect: "\u72B6\u6001\u540C\u6B65\u65AD\u8FDE\uFF0C\u91CD\u8FDE\u4E2D\u2026",
@@ -2390,8 +2363,6 @@ var zh = {
   descOpenaiApiKey: "\u5BC6\u94A5\u53EA\u4FDD\u5B58\u5728\u5BBF\u4E3B\uFF080600 \u8BBE\u7F6E\u6587\u4EF6\uFF09\uFF0C\u4E0D\u56DE\u4F20\u6D4F\u89C8\u5668\u3001\u4E0D\u8FDB\u65E5\u5FD7\u3002\u7559\u7A7A = \u6CBF\u7528 profile \u91CC\u7684 openaiTts.apiKeys[\u9884\u8BBE]/apiKey\uFF1B\u586B\u4E86\u5219\u8986\u76D6",
   openaiApiKeysLabel: "\u5404\u9884\u8BBE\u5BC6\u94A5\uFF08\u8DDF\u9884\u8BBE\u8D70\uFF09",
   descOpenaiApiKeys: "\u7ED9\u6BCF\u4E2A\u5728\u7EBF\u9884\u8BBE\u5355\u72EC\u914D key\uFF1A\u5207\u5230\u54EA\u4E2A\u9884\u8BBE\u5C31\u7528\u54EA\u628A\uFF0C\u4E92\u4E0D\u5E72\u6270\u3002\u7559\u7A7A\u7684\u9884\u8BBE\u56DE\u843D\u5230\u4E0A\u9762\u7684\u5168\u5C40\u5BC6\u94A5\uFF0C\u518D\u56DE\u843D profile\u3002\u53EA\u4FDD\u5B58\u5728\u5BBF\u4E3B\u4FA7",
-  mimoApiKeyLabel: "\u5C0F\u7C73 MiMo \u5BC6\u94A5",
-  descMimoApiKey: "\u5C0F\u7C73 MiMo \u7684 key\uFF08\u8D70 api-key \u5934\uFF0C\u4E0D\u662F Bearer\uFF09\u3002\u53EA\u4FDD\u5B58\u5728\u5BBF\u4E3B\u4FA7\uFF1B\u7559\u7A7A = \u6CBF\u7528 profile \u7684 mimoTts.apiKey",
   secretSaved: "\u5DF2\u4FDD\u5B58",
   secretSaveFailed: "\u4FDD\u5B58\u5931\u8D25\uFF1A\u5BBF\u4E3B\u672A\u63A5\u53D7\uFF08\u68C0\u67E5\u662F\u5426\u88AB\u7B56\u7565\u62E6\u622A\uFF09",
   secretKeep: "\u5DF2\u4FDD\u5B58\uFF08\u7559\u7A7A\u4FDD\u6301\u4E0D\u53D8\uFF09",
@@ -2437,17 +2408,13 @@ var zh = {
   voicePrev: "\u4E0A\u4E00\u97F3\u8272",
   voiceNext: "\u4E0B\u4E00\u97F3\u8272",
   descVoice: "Edge \u4E91\u7AEF\u97F3\u8272\uFF08\u8FDB\u5165\u65F6\u81EA\u52A8\u52A0\u8F7D\u5FAE\u8F6F\u5168\u90E8\u97F3\u8272\uFF0C\u5E38\u7528\u4E2D\u6587\u97F3\u8272\u7F6E\u9876\uFF0C\u4E0B\u62C9\u6216 \u25C0\u25B6 \u9009\uFF1B\u4E5F\u53EF\u300C\u81EA\u5B9A\u4E49\u300D\u586B ShortName\uFF09",
-  descVoiceLocal: "\u672C\u5730\u97F3\u8272\uFF08vits \u4E94\u4E2A\u8BF4\u8BDD\u4EBA\u5168\u90E8\u5217\u51FA\uFF0C\u4E0B\u62C9\u9009\u6216 \u25C0\u25B6 \u5207\u6362\uFF1B\u65E0\u9700\u81EA\u5B9A\u4E49\uFF09",
-  descTtsEngine: "\u672C\u5730 VITS\uFF08\u7EAF\u4E2D\u6587\uFF09/ \u672C\u5730 Kokoro\uFF08\u4E2D\u82F1\u5747\u53EF\uFF09/ Edge \u4E91\u7AEF\uFF08\u97F3\u8D28\u6700\u81EA\u7136\uFF0C\u6587\u672C\u4E0A\u5FAE\u8F6F\uFF09/ OpenAI \u517C\u5BB9\u670D\u52A1\uFF08\u81EA\u5EFA\u6216\u6258\u7BA1\uFF0C\u6587\u672C\u53D1\u5F80\u914D\u7F6E\u7684\u5730\u5740\uFF09/ \u5C0F\u7C73 MiMo\uFF08TTS \u7CFB\u5217\u9650\u65F6\u514D\u8D39\uFF0C\u6587\u672C\u53D1\u5F80\u5C0F\u7C73\uFF09",
-  engineVits: "\u672C\u5730 VITS",
-  engineKokoro: "\u672C\u5730\u4E2D\u82F1",
+  descTtsEngine: "\u672C\u5730\u6A21\u578B\u5728\u8FD9\u53F0\u7535\u8111\u4E0A\u5408\u6210\u3002Edge \u4E91\u7AEF\u5C06\u6717\u8BFB\u6587\u672C\u53D1\u9001\u5230\u5FAE\u8F6F\u3002OpenAI \u517C\u5BB9\u5C06\u6717\u8BFB\u6587\u672C\u53D1\u9001\u5230\u6240\u914D\u7F6E\u7684\u5730\u5740\u3002",
+  engineKokoro: "Kokoro FP32",
+  engineLocal: "\u672C\u5730\u6A21\u578B",
   engineEdge: "Edge \u4E91\u7AEF",
   engineOpenai: "OpenAI \u517C\u5BB9",
-  engineMimo: "\u5C0F\u7C73 MiMo",
   descVoiceOpenai: "\u5148\u9009\u4E0A\u9762\u7684\u5728\u7EBF\u9884\u8BBE\uFF0C\u4E0B\u9762\u5373\u5217\u51FA\u8BE5\u670D\u52A1\u7684\u97F3\u8272\uFF1B\u81EA\u5B9A\u4E49\u7AEF\u70B9\u7559\u7A7A = \u7528\u670D\u52A1\u7AEF\u9ED8\u8BA4\u97F3\u8272\u3002\u624B\u586B\u4F1A\u8986\u76D6\u5217\u8868\u9009\u62E9",
-  descVoiceMimo: "MiMo \u9884\u7F6E\u97F3\u8272\u540D\uFF08\u7559\u7A7A = \u914D\u7F6E\u91CC\u7684 mimoTts.voice\uFF0C\u9ED8\u8BA4 mimo_default\uFF09\uFF1B\u9884\u7F6E\uFF1Amimo_default\u3001\u51B0\u7CD6\u3001\u8309\u8389\u3001\u82CF\u6253\u3001\u767D\u6866\u3001Mia\u3001Chloe\u3001Milo\u3001Dean",
   engineRemoteDown: "\u670D\u52A1\u4E0D\u53EF\u7528",
-  errMimoKeyMissing: "\u672A\u914D\u7F6E\u5C0F\u7C73 MiMo \u7684 API Key\uFF1A\u8BF7\u5728\u672C\u8BBE\u7F6E\u5361\u7247\u586B\u5199\uFF0C\u6216\u5728 profile \u7684 mimoTts.apiKey \u4E2D\u914D\u7F6E",
   engineUnavailableShort: "\u4E0D\u53EF\u7528",
   errOpenaiConfigMissing: "\u8FD8\u6CA1\u914D\u597D\u7AEF\u70B9\uFF1A\u5728\u4E0B\u65B9\u300C\u5728\u7EBF\u9884\u8BBE\u300D\u9009\u4E00\u5BB6\uFF08\u901A\u5E38\u53EA\u9700\u586B key\uFF09\uFF0C\u6216\u9009\u300C\u81EA\u5B9A\u4E49\u300D\u624B\u586B\u63A5\u53E3\u5730\u5740\u4E0E\u6A21\u578B\u540D",
   engineMissingKey: "\u7F3A API Key",
@@ -2462,7 +2429,7 @@ var zh = {
   segTuning: "\u8C03\u97F3\u4E0E\u6392\u969C",
   segReplacements: "\u7EA0\u9519\u8BCD\u8868",
   errApiKeyMissingHint: "\u6717\u8BFB\u670D\u52A1\u9700\u8981 API Key\uFF1A\u8BF7\u5728\u4E0A\u65B9\u586B\u5199\u5BC6\u94A5\u540E\u518D\u70B9\u300C\u6D4B\u8BD5\u6717\u8BFB\u300D\uFF0C\u6216\u5207\u6362\u4E3A\u672C\u5730\u5F15\u64CE",
-  ttsKeyMissingNotice: "\u5728\u7EBF\u6717\u8BFB\u7F3A\u5C11 API Key\uFF1A\u8BC6\u522B\u4E0E\u5B57\u5E55\u53EF\u7528\uFF0C\u6717\u8BFB\u4F1A\u5931\u8D25\uFF1B\u8BF7\u5230\u300C\u8BBE\u7F6E \u2192 \u8BED\u97F3\u6A21\u5F0F\u300D\u586B Key\uFF0C\u6216\u5207\u6362\u4E3A\u672C\u5730\u5F15\u64CE\uFF08Edge/\u672C\u5730 VITS/Kokoro\uFF09",
+  ttsKeyMissingNotice: "\u5728\u7EBF\u6717\u8BFB\u7F3A\u5C11 API Key\uFF1A\u8BC6\u522B\u4E0E\u5B57\u5E55\u53EF\u7528\uFF0C\u6717\u8BFB\u4F1A\u5931\u8D25\uFF1B\u8BF7\u5230\u300C\u8BBE\u7F6E \u2192 \u8BED\u97F3\u6A21\u5F0F\u300D\u586B Key\uFF0C\u6216\u5207\u6362\u4E3A\u672C\u5730\u5F15\u64CE\uFF08Edge/\u672C\u5730\u6A21\u578B\uFF09",
   ttsProbeAuthFail: "\u6717\u8BFB\u88AB\u670D\u52A1\u7AEF\u62D2\u7EDD\uFF08\u591A\u4E3A API Key \u7F3A\u5931\u6216\u65E0\u6548\uFF09\uFF1A\u8BF7\u5230\u300C\u8BBE\u7F6E \u2192 \u8BED\u97F3\u6A21\u5F0F\u300D\u586B\u5199\u6216\u66F4\u65B0 Key\uFF0C\u6216\u5207\u6362\u4E3A\u672C\u5730\u5F15\u64CE",
   previewAuth: "\u670D\u52A1\u7AEF\u62D2\u7EDD\u9274\u6743\uFF1AAPI Key \u7F3A\u5931\u6216\u65E0\u6548",
   errRemoteTts: "\u6717\u8BFB\u670D\u52A1\u8FDE\u4E0D\u4E0A\u3001\u62A5\u9519\u6216\u592A\u6162\uFF1B\u914D\u7F6E\u4E86\u56DE\u9000\u65F6\u8FD9\u671F\u95F4\u7528\u672C\u5730\u5F15\u64CE\u6717\u8BFB",
@@ -2506,16 +2473,25 @@ var zh = {
   unitDb: "\u5206\u8D1D",
   descSilence: "\u8BF4\u5B8C\u6574\u4E00\u53E5\u7684\u9759\u97F3\u505C\u987F\u6BEB\u79D2\u6570\uFF08\u9ED8\u8BA4 500 \u6BEB\u79D2\uFF1B\u81F3\u5C11 250ms \u8BED\u97F3\u624D\u5224\u53E5\uFF0C\u9632\u77ED\u4FC3\u566A\u58F0\u8BEF\u89E6\u53D1\uFF09",
   descIdle: "\u65E0\u6D3B\u52A8\u81EA\u52A8\u9000\u51FA\u8BED\u97F3\u6A21\u5F0F\u7684\u5206\u949F\u6570\uFF08\u9ED8\u8BA4 5\uFF1B\u9000\u51FA\u524D 30 \u79D2\u4F1A\u6709\u5012\u6570\u9884\u8B66\uFF09",
-  descModelHost: "ASR \u6A21\u578B\u4E0B\u8F7D\u6E90\uFF08\u5B98\u65B9\u6E90 / \u56FD\u5185\u955C\u50CF\uFF0C\u6216\u9009\u300C\u81EA\u5B9A\u4E49\u300D\u586B\u4EFB\u610F\u955C\u50CF\uFF09",
+  descModelHost: "VAD \u548C\u672C\u5730\u6717\u8BFB\u6A21\u578B\u4E0B\u8F7D\u6E90\uFF08\u5B98\u65B9\u6E90 / \u56FD\u5185\u955C\u50CF\uFF0C\u6216\u9009\u300C\u81EA\u5B9A\u4E49\u300D\u586B\u4EFB\u610F\u955C\u50CF\uFF09",
   descAutoSend: "\u9759\u97F3\u5230\u70B9\u81EA\u52A8\u53D1\u9001\uFF08\u8FDE\u7EED\u591A\u6BB5\u62FC\u6210\u4E00\u6761\uFF1B\u5173=\u53EA\u8FDB\u8349\u7A3F\uFF1B\u8BF4\u8BDD\u8FC7\u7A0B\u4E2D\u6309\u4F4F Ctrl \u53EF\u7ACB\u5373\u53D1\u9001\uFF0Chold \u6A21\u5F0F\u677E\u624B\u5373\u53D1\u9001\uFF09",
   descAutoSendDelay: "\u8BED\u97F3\u5B9A\u7A3F\u540E\u81EA\u52A8\u53D1\u9001\u524D\u7684\u989D\u5916\u7B49\u5F85\uFF08\u6BEB\u79D2\uFF09\u3002\u8BBE\u4E3A 0 \u53EF\u8DF3\u8FC7\u8FD9\u6BB5\u7B49\u5F85\u3002\u4E0B\u6B21\u8FDB\u5165\u8BED\u97F3\u6A21\u5F0F\u65F6\u751F\u6548\u3002",
   // 批 7N 重做 5/5：明确「开启后下次进入语音会话即生效」——消除「点完为何不立即恢复」的预期差。
   descAutoResume: "\u5207\u6362\u56DE\u4E0A\u6B21\u8BED\u97F3\u4F1A\u8BDD\u65F6\u81EA\u52A8\u6062\u590D\u8BED\u97F3\u6A21\u5F0F\uFF08\u9ED8\u8BA4\u5173\uFF1B\u5F00\u542F\u540E\u4E0B\u6B21\u8FDB\u5165\u8BED\u97F3\u4F1A\u8BDD\u5373\u751F\u6548\u2014\u2014\u81EA\u52A8\u8FDB\u5165\u8BED\u97F3\u6A21\u5F0F + \u6062\u590D\u4E0A\u6B21\u4F1A\u8BDD\uFF1B\u5173\u95ED\u5219\u9700\u624B\u52A8\u6309 Ctrl+Shift+V \u91CD\u65B0\u8FDB\u5165\uFF09",
   descSpokenFormat: "\u8BED\u97F3\u4F1A\u8BDD\u6CE8\u5165\u53E3\u8BED\u5316\u63D0\u793A\u8BCD\uFF08\u56DE\u590D\u53E3\u8BED\u5316\u3001\u77ED\u53E5\u3001\u4E0D\u7528 Markdown \u6392\u7248\u7B26\u53F7\uFF0C\u6717\u8BFB\u66F4\u987A\u66F4\u5FEB\uFF1B\u9ED8\u8BA4\u5F00\uFF0C\u6539\u52A8\u5373\u65F6\u751F\u6548\uFF09",
-  descSenseVoice: "\u8BC6\u522B\u6A21\u5F0F\uFF1A\u5F00 = \u51C6\u786E\u6A21\u5F0F\uFF08SenseVoice \u5B9A\u7A3F\uFF0C\u5E26\u6807\u70B9+\u6570\u5B57\u5F52\u4E00\u5316\uFF0C\u957F\u53E5\u5728 CPU \u4E0A\u53EF\u80FD\u7B49\u6570\u79D2\uFF09\uFF1B\u5173 = \u5FEB\u901F\u6A21\u5F0F\uFF08\u6D41\u5F0F\u7ED3\u679C\u76F4\u63A5\u5B9A\u7A3F\uFF0C\u4E0D\u7B49 228MB \u91CD\u8BD1\u6A21\u578B\uFF0C\u51C6\u786E\u5EA6\u7565\u964D\uFF09",
+  descAsrModel: "\u5404\u6A21\u578B\u90FD\u8FB9\u8BF4\u8FB9\u51FA\u5B57\uFF0C\u505C\u987F\u540E\u6309\u73B0\u6709\u8BBE\u7F6E\u81EA\u52A8\u53D1\u9001\u3002Qwen3-ASR \u9700\u8981 Apple \u82AF\u7247 Mac \u548C uv\u3002\u5207\u6362\u540E\u9000\u51FA\u5E76\u91CD\u65B0\u8FDB\u5165\u8BED\u97F3\u6A21\u5F0F\u5373\u53EF\uFF0C\u65E0\u9700\u91CD\u542F DeepSeek\u3002",
+  descRetranscribe: "\u9ED8\u8BA4\u5173\u95ED\u3002\u6253\u5F00\u540E\uFF0C\u5F53\u524D Qwen3-ASR \u4F1A\u5728\u53E5\u672B\u91CD\u65B0\u8BC6\u522B\u6574\u6BB5\u97F3\u9891\uFF0C\u53EF\u80FD\u589E\u52A0\u7B49\u5F85\u65F6\u95F4\u3002",
+  asrModelLabel: "\u8BED\u97F3\u8BC6\u522B\u6A21\u578B",
+  asrQwen: "Qwen3-ASR 0.6B 8-bit\uFF08\u6D41\u5F0F\uFF09",
+  asrQwenLarge: "Qwen3-ASR 1.7B 8-bit\uFF08\u6D41\u5F0F\uFF09",
+  qwenUnsupported: "Qwen3-ASR (MLX) \u9700\u8981 Apple \u82AF\u7247 Mac \u5BBF\u4E3B\u3002",
+  qwenNeedsUv: "\u8BF7\u5148\u5728\u8FD0\u884C DeepSeek \u7684 Mac \u5B89\u88C5 uv\uFF0C\u518D\u56DE\u5230\u8FD9\u91CC\u3002",
+  qwenIdle: "\u9996\u6B21\u4F7F\u7528\u9700\u8981\u51C6\u5907 Python \u73AF\u5883\u548C\u6A21\u578B\u6587\u4EF6\u3002",
+  qwenLoading: "\u6B63\u5728\u51C6\u5907 Qwen3-ASR\uFF0C\u9996\u6B21\u4E0B\u8F7D\u53EF\u80FD\u9700\u8981\u51E0\u5206\u949F\u3002",
+  qwenFailed: "Qwen3-ASR \u672A\u80FD\u542F\u52A8\u3002\u8BF7\u68C0\u67E5\u4E0B\u8F7D\u7F51\u7EDC\uFF0C\u518D\u8BD5\u4E00\u6B21\u3002",
+  qwenPrepare: "\u51C6\u5907\u6A21\u578B",
   recognizingSec: "\u8BC6\u522B\u4E2D\u2026 {sec}s",
   descToolBeep: '\u5DE5\u5177\u8C03\u7528\u63D0\u793A\u97F3\uFF08\u9ED8\u8BA4\u5173\uFF09\uFF1AAI \u601D\u8003/\u8C03\u7528\u5DE5\u5177\u65F6"\u6EF4"\u4E00\u58F0\uFF1B\u5ACC\u5435\u5C31\u4FDD\u6301\u5173\u95ED',
-  descSenseITN: "SenseVoice \u6570\u5B57/\u65E5\u671F/\u683C\u5F0F\u89C4\u8303\u5316\uFF08\u9ED8\u8BA4\u5F00\uFF1B\u5173\u95ED\u540E\u8F93\u51FA\u66F4\u63A5\u8FD1\u53E3\u8BED\u539F\u6587\uFF09",
   descCaptionFontSize: "\u6D6E\u5C42\u5B57\u5E55\u5B57\u53F7\u6863\u4F4D\uFF08\u5C0F 12 / \u6807\u51C6 14 / \u5927 18 / \u7279\u5927 24 px\uFF1B\u9ED8\u8BA4\u5C0F\u4E0E\u73B0\u72B6\u5B57\u8282\u7B49\u4EF7\uFF09",
   descCaptionMaxWidth: "\u6D6E\u5C42\u5B57\u5E55\u5BBD\u5EA6\u6863\u4F4D\uFF0850vw / 70vw / 90vw\uFF1B\u9ED8\u8BA4 70vw\uFF1B24px \u591A\u884C\u65F6\u53D7 30vh \u9AD8\u5EA6\u7EA6\u675F\u4E0D\u76D6\u8F93\u5165\u6846\uFF09",
   captionSizeS: "\u5C0F",
@@ -2574,7 +2550,7 @@ var zh = {
   descWakeWord: "\u5524\u9192\u8BCD\uFF08\u9ED8\u8BA4\u5173\uFF1B\u5982\u300C\u4F60\u597D\u5C0FD\u300D\uFF09\uFF1A\u8BF4\u51FA\u8BCD\u5934\u624D\u8FDB\u5165\u8BC6\u522B\uFF0C\u907F\u514D\u8BEF\u89E6\u3002\u53EF\u4E0E\u547D\u4EE4\u8FDE\u8BF4\uFF08\u300C\u4F60\u597D\u5C0FD\uFF0C\u5E2E\u6211\u67E5\u5929\u6C14\u300D\u2014\u2014\u8BCD\u5934\u4F1A\u81EA\u52A8\u5265\u6389\u3001\u4E0D\u8FDB\u6D88\u606F\uFF09\uFF1B\u6BCF\u53E5\u65AD\u53E5\u6216\u6253\u65AD\u540E\u9700\u91CD\u8BF4\uFF1B\u4EC5\u6301\u7EED\u8046\u542C/\u8BF4\u5B8C\u5C31\u5173\u6A21\u5F0F\u751F\u6548\uFF08\u6309\u4F4F\u8BF4\u8BDD hold \u6A21\u5F0F\u4E0B\u4E0D\u751F\u6548\uFF1Bmanual \u624B\u52A8\u6253\u65AD\u6216 detect \u56DE\u843D manual \u65F6\uFF0C\u7A7A\u95F2\u671F\u5524\u9192\u8BCD\u7167\u5E38\u751F\u6548\uFF0C\u6717\u8BFB\u671F\u6309\u4F4F\u9EA6\u514B\u98CE/Ctrl \u6253\u65AD\uFF09\u3002\u5339\u914D\u5E26\u5BB9\u9519\uFF08\u540C\u97F3\u5B57 / \u524D\u5BFC\u8BED\u6C14\u8BCD\uFF09\uFF0C\u5EFA\u8BAE 3-4 \u5B57\uFF1B\u975E\u4E13\u7528 KWS \u5F15\u64CE\uFF0C\u5608\u6742\u73AF\u5883\u53EF\u80FD\u5EF6\u8FDF\u6216\u8BEF\u6FC0\u6D3B",
   wakePlaceholder: "\u5982\uFF1A\u4F60\u597D\u5C0FD",
   settingsCardDesc: "\u672C\u5730\u8BC6\u522B + \u9010\u53E5\u6717\u8BFB\uFF0C\u5F00\u53E3\u5373\u53EF\u6253\u65AD\u3002\u8BBE\u7F6E\u5206\u56DB\u6BB5\uFF1A\u8BED\u97F3\u8F93\u5165\u3001\u6717\u8BFB\u3001\u663E\u793A\u4E0E\u4EA4\u4E92\u3001\u9AD8\u7EA7\uFF1B\u6539\u5B8C\u5373\u65F6\u751F\u6548\u3002",
-  settingsEffectiveNote: "\u751F\u6548\u65F6\u673A\u5206\u56DB\u6863\uFF1A\u2460 \u5373\u65F6\u2014\u2014\u6717\u8BFB\u5F15\u64CE / \u97F3\u8272 / \u8BED\u901F / Kokoro \u6A21\u578B\u7CBE\u5EA6\uFF08\u5DF2\u7F13\u5B58\u5219\u5373\u65F6\uFF0C\u5426\u5219\u4E0B\u6B21\u4E0B\u8F7D\uFF09/ \u53E3\u8BED\u5316\u63D0\u793A\u8BCD\uFF08\u5BF9\u540E\u7EED\u56DE\u590D\u751F\u6548\uFF09/ \u6717\u8BFB\u56DE\u590D / \u72B6\u6001\u6761 / \u5B57\u5E55\u6D6E\u5C42 / \u6A21\u578B\u955C\u50CF\uFF08\u4E0B\u6B21\u4E0B\u8F7D\u5C1D\u8BD5\u5373\u751F\u6548\uFF09\uFF1B\u2461 \u4E0B\u6B21\u8BC6\u522B\u65F6\u2014\u2014\u5B9A\u7A3F\u91CD\u8BD1\uFF08SenseVoice\uFF09/ \u9006\u6587\u672C\u5F52\u4E00\u5316\uFF1B\u2462 \u4E0B\u4E00\u6BB5\u8BDD\u2014\u2014\u9759\u97F3\u5224\u5B9A\u65F6\u957F\uFF08\u65AD\u53E5\u7AEF\u70B9\uFF09\uFF1B\u2463 \u4E0B\u6B21\u8FDB\u5165\u8BED\u97F3\u6A21\u5F0F\u2014\u2014\u6253\u65AD\u7075\u654F\u5EA6 / \u6253\u65AD\u65B9\u5F0F / \u56DE\u58F0\u95E8\u63A7 / \u5FEB\u6377\u952E / \u81EA\u52A8\u53D1\u9001 / \u81EA\u52A8\u53D1\u9001\u7B49\u5F85 / \u81EA\u52A8\u6062\u590D / \u4EA4\u4E92\u6A21\u5F0F / \u5524\u9192\u8BCD / \u5DE5\u5177\u63D0\u793A\u97F3 / \u5B57\u5E55\u5B57\u53F7 / \u5B57\u5E55\u5BBD\u5EA6 / \u77ED\u5E94\u7B54\u8BA9\u4F4D / \u8BA9\u4F4D\u7A97\u53E3 / \u6253\u65AD\u8BED\u97F3\u62A2\u6551 / LLM \u7EA0\u9519 / \u7A7A\u95F2\u65F6\u957F\u3002\u4E0B\u6B21\u8FDB\u5165\u8BED\u97F3\u6A21\u5F0F\u624D\u751F\u6548\u7684\u9879\u4F1A\u5217\u5728\u5361\u7247\u9876\u90E8\uFF08\u542B\u5F53\u524D\u751F\u6548\u503C\uFF09\u3002",
+  settingsEffectiveNote: "\u751F\u6548\u65F6\u673A\u5206\u56DB\u6863\uFF1A\u2460 \u5373\u65F6\u2014\u2014\u6717\u8BFB\u5F15\u64CE / \u97F3\u8272 / \u8BED\u901F/ \u53E3\u8BED\u5316\u63D0\u793A\u8BCD\uFF08\u5BF9\u540E\u7EED\u56DE\u590D\u751F\u6548\uFF09/ \u6717\u8BFB\u56DE\u590D / \u72B6\u6001\u6761 / \u5B57\u5E55\u6D6E\u5C42 / \u6A21\u578B\u955C\u50CF\uFF08\u4E0B\u6B21\u4E0B\u8F7D\u5C1D\u8BD5\u5373\u751F\u6548\uFF09\uFF1B\u2461 \u4E0B\u6B21\u8BC6\u522B\u65F6\u2014\u2014\u4E8C\u6B21\u8BC6\u522B\uFF1B\u2462 \u4E0B\u4E00\u6BB5\u8BDD\u2014\u2014\u9759\u97F3\u5224\u5B9A\u65F6\u957F\uFF08\u65AD\u53E5\u7AEF\u70B9\uFF09\uFF1B\u2463 \u4E0B\u6B21\u8FDB\u5165\u8BED\u97F3\u6A21\u5F0F\u2014\u2014\u8BED\u97F3\u8BC6\u522B\u6A21\u578B / \u6253\u65AD\u7075\u654F\u5EA6 / \u6253\u65AD\u65B9\u5F0F / \u56DE\u58F0\u95E8\u63A7 / \u5FEB\u6377\u952E / \u81EA\u52A8\u53D1\u9001 / \u81EA\u52A8\u53D1\u9001\u7B49\u5F85 / \u81EA\u52A8\u6062\u590D / \u4EA4\u4E92\u6A21\u5F0F / \u5524\u9192\u8BCD / \u5DE5\u5177\u63D0\u793A\u97F3 / \u5B57\u5E55\u5B57\u53F7 / \u5B57\u5E55\u5BBD\u5EA6 / \u77ED\u5E94\u7B54\u8BA9\u4F4D / \u8BA9\u4F4D\u7A97\u53E3 / \u6253\u65AD\u8BED\u97F3\u62A2\u6551 / LLM \u7EA0\u9519 / \u7A7A\u95F2\u65F6\u957F\u3002\u4E0B\u6B21\u8FDB\u5165\u8BED\u97F3\u6A21\u5F0F\u624D\u751F\u6548\u7684\u9879\u4F1A\u5217\u5728\u5361\u7247\u9876\u90E8\uFF08\u542B\u5F53\u524D\u751F\u6548\u503C\uFF09\u3002",
   effectivePending: "\u6709 {count} \u9879\u4FEE\u6539\u5C06\u5728\u4E0B\u6B21\u8FDB\u5165\u8BED\u97F3\u6A21\u5F0F\u65F6\u751F\u6548\uFF1A{items}",
   valueOn: "\u5F00",
   valueOff: "\u5173",
@@ -2586,7 +2562,7 @@ var zh = {
   telUtteranceEnd: "\u8BF4\u5B8C",
   telEndpoint: "\u7AEF\u70B9",
   // 「提交」= 定稿上传发起；「定稿就绪」= 定稿文本可用。两者之间是宿主定稿耗时
-  // （SenseVoice 整段重译），故不得都叫「定稿」——2026-11-03 补 final-ready 时改名。
+  // （整段复识），故不得都叫「定稿」——2026-11-03 补 final-ready 时改名。
   telSubmitted: "\u63D0\u4EA4",
   telFinalReady: "\u5B9A\u7A3F\u5C31\u7EEA",
   telFirstTokenLabel: "\u9996Token",
@@ -2595,10 +2571,7 @@ var zh = {
   telFirstPlayed: "\u9996\u97F3",
   // 模型管理（设置面板实时状态/重试）
   modelsTitle: "\u8BED\u97F3\u6A21\u578B",
-  modelsDisabled: "\u5DF2\u5173\u95ED\uFF08\u8BBE\u7F6E\u4E2D\u5F00\u542F\uFF09",
-  modelStreamingAsr: "\u6D41\u5F0F\u8BC6\u522B",
   modelVad: "\u7AEF\u70B9 VAD",
-  modelSense: "\u5B9A\u7A3F\u91CD\u8BD1",
   modelsReady: "\u5C31\u7EEA",
   modelsDownloading: "{file} {percent}%",
   modelsFail: "\u4E0B\u8F7D\u5931\u8D25\uFF08{sec} \u79D2\u540E\u81EA\u52A8\u91CD\u8BD5\uFF09",
@@ -2612,7 +2585,7 @@ var zh = {
   engineLoading: "\u52A0\u8F7D\u4E2D\u2026",
   engineReady: "\u5C31\u7EEA",
   engineError: "\u52A0\u8F7D\u5931\u8D25",
-  errKokoroNeedsNode: "\u672C\u5730 Kokoro \u65E0\u6CD5\u5728\u5B98\u65B9\u684C\u9762\u7AEF\uFF08Electron\uFF09\u5185\u76F4\u63A5\u8FD0\u884C\uFF1A\u8BF7\u5728\u7CFB\u7EDF PATH \u4E0A\u5B89\u88C5 Node.js \u226518\uFF08\u6216\u8BBE\u73AF\u5883\u53D8\u91CF DSHVM_NODE \u6307\u5411\u5B83\uFF09\uFF0C\u6216\u628A\u6717\u8BFB\u5F15\u64CE\u5207\u6362\u4E3A Edge / \u672C\u5730 VITS\u3002",
+  errKokoroNeedsNode: "\u672C\u5730 Kokoro \u65E0\u6CD5\u5728\u5B98\u65B9\u684C\u9762\u7AEF\uFF08Electron\uFF09\u5185\u76F4\u63A5\u8FD0\u884C\uFF1A\u8BF7\u5728\u7CFB\u7EDF PATH \u4E0A\u5B89\u88C5 Node.js \u226518\uFF08\u6216\u8BBE\u73AF\u5883\u53D8\u91CF DSHVM_NODE \u6307\u5411\u5B83\uFF09\uFF0C\u6216\u628A\u6717\u8BFB\u5F15\u64CE\u5207\u6362\u4E3A Edge\u3002",
   ttsModelsMissing: "\u672C\u5730\u6A21\u578B\u672A\u5C31\u7EEA",
   ttsDownload: "\u4E0B\u8F7D",
   ttsDelete: "\u5220\u9664",
@@ -2620,10 +2593,7 @@ var zh = {
   ttsDeleting: "\u5220\u9664\u4E2D\u2026",
   ttsDownloadHint: "\u4E0B\u8F7D\u8BE5\u5F15\u64CE\u7684\u672C\u5730\u6A21\u578B\uFF1B\u4E0B\u8F7D\u5B8C\u6210\u540E\u7ACB\u5373\u5C31\u7EEA\uFF0C\u53EF\u8BD5\u542C/\u6717\u8BFB",
   ttsDeleteHint: "\u5220\u9664\u672C\u5730\u6A21\u578B\uFF08\u91CA\u653E\u7A7A\u95F4\uFF1B\u4E0B\u6B21\u4F7F\u7528\u4F1A\u81EA\u52A8\u91CD\u65B0\u4E0B\u8F7D\uFF09",
-  dataFlowHint: "\u6570\u636E\u6D41\u5411\uFF1AASR \u8BC6\u522B\uFF08zipformer2+SenseVoice\uFF09\u59CB\u7EC8\u672C\u5730\uFF1BTTS \u6717\u8BFB\u53D6\u51B3\u4E8E\u5F15\u64CE\uFF08edge=\u5FAE\u8F6F\u4E91\u7AEF\uFF0Copenai/mimo=\u7B2C\u4E09\u65B9\u4E91\u7AEF\uFF0Cvits/kokoro=\u672C\u5730\uFF09",
-  kokoroModelInt8: "int8\uFF08\u4F53\u79EF\u8F83\u5C0F\uFF09",
-  kokoroModelFp32: "fp32\uFF08\u9ED8\u8BA4\uFF09",
-  descKokoroModel: "Kokoro \u6A21\u578B\u7CBE\u5EA6\uFF1Aint8 \u4F53\u79EF\u5C0F/\u52A0\u8F7D\u5FEB\uFF08\u7EAF CPU \u670D\u52A1\u5668\u6216\u4F4E\u5E26\u5BBD\u63A8\u8350\uFF09\uFF1BFP32 \u4E3A\u9ED8\u8BA4\uFF0C\u97F3\u8D28\u66F4\u597D\u4F46\u7EA6 311MB\u3001\u66F4\u6162\uFF08\u6709\u72EC\u7ACB\u663E\u5361\u6216\u5927\u5185\u5B58\u673A\u5668\u63A8\u8350\uFF09\u3002\u4E24\u6863\u5171\u7528\u540C\u4E00\u5957 103 \u97F3\u8272\uFF0C\u5207\u6362\u5373\u65F6\u751F\u6548\u3002",
+  dataFlowHint: "\u6570\u636E\u6D41\u5411\uFF1AASR \u8BC6\u522B\u59CB\u7EC8\u672C\u5730\uFF1BTTS \u6717\u8BFB\u53D6\u51B3\u4E8E\u5F15\u64CE\uFF08edge=\u5FAE\u8F6F\u4E91\u7AEF\uFF0Copenai=\u914D\u7F6E\u7684\u517C\u5BB9\u7AEF\u70B9\uFF0Ckokoro=\u672C\u5730\uFF09",
   // 设置分组标题
   secRead: "\u6717\u8BFB\u4E0E\u97F3\u8272",
   secInterrupt: "\u6253\u65AD\u4E0E\u9759\u97F3",
@@ -2634,7 +2604,6 @@ var zh = {
   // 字段标题镜像键（*Label 后缀）：设置行标题经 settings-form 的 tr(`${name}Label`) 取值。
   // 批 C 曾与 settings-form 的 FIELD_LABELS 中文双轨并行；整合批已删 FIELD_LABELS，
   // *Label 键现在是行标题唯一真源（R1 M-2：孪生 base 键已删，防双轨漂移复发）。
-  senseITNLabel: "\u9006\u6587\u672C\u5F52\u4E00\u5316",
   captionFontSizeLabel: "\u5B57\u5E55\u5B57\u53F7",
   captionMaxWidthLabel: "\u5B57\u5E55\u5BBD\u5EA6",
   backchannelYieldLabel: "\u77ED\u5E94\u7B54\u8BA9\u4F4D",
@@ -2654,7 +2623,6 @@ var zh = {
   autoResumeHint: "\u300C\u81EA\u52A8\u6062\u590D\u300D= \u5F00\u542F\u540E\u5207\u6362\u56DE\u4E0A\u6B21\u8BED\u97F3\u4F1A\u8BDD\u4F1A\u81EA\u52A8\u8FDB\u5165\u8BED\u97F3\u6A21\u5F0F\u5E76\u6062\u590D\u4E0A\u6B21\u4F1A\u8BDD\uFF1B\u5173\u95ED\u5219\u9700\u624B\u52A8\u6309 Ctrl+Shift+V",
   // —— 国际化补全（字段标题/音色描述词/错误码文案/试听分类）——
   ttsEngineLabel: "\u6717\u8BFB\u5F15\u64CE",
-  kokoroModelLabel: "Kokoro \u6A21\u578B\u7CBE\u5EA6",
   voiceLabel: "\u97F3\u8272",
   rateLabel: "\u8BED\u901F",
   interruptLevelLabel: "\u6253\u65AD\u7075\u654F\u5EA6",
@@ -2667,7 +2635,7 @@ var zh = {
   autoSendLabel: "\u81EA\u52A8\u53D1\u9001",
   autoSendDelayMsLabel: "\u81EA\u52A8\u53D1\u9001\u7B49\u5F85\uFF08\u6BEB\u79D2\uFF09",
   autoResumeLabel: "\u81EA\u52A8\u6062\u590D",
-  senseVoiceLabel: "\u5B9A\u7A3F\u91CD\u8BD1",
+  retranscribeLabel: "\u4E8C\u6B21\u8BC6\u522B",
   spokenFormatLabel: "\u53E3\u8BED\u5316\u63D0\u793A\u8BCD",
   silenceMsLabel: "\u9759\u97F3\u505C\u987F",
   idleTimeoutMinutesLabel: "\u7A7A\u95F2\u8D85\u65F6",
@@ -2715,7 +2683,7 @@ var en = {
   stateVoiceMode: "Voice Mode",
   ttsNoticeFail: "Read-aloud connection failed: retrying\u2026",
   ttsSkipNotice: "One sentence failed to read and was skipped (resend the message to retry)",
-  ttsUnavailableNotice: "Read-aloud keeps failing: cloud TTS is unavailable. Try again later, or switch the read-aloud engine to local VITS / Kokoro in settings",
+  ttsUnavailableNotice: "Read-aloud keeps failing: cloud TTS is unavailable. Try again later, or switch the read-aloud engine to a local model in settings",
   ttsProbeFail: "Read-aloud self-check failed: the cloud endpoint may have changed, or the network is down. Switch to local/another engine in settings, then run Self-test",
   enterFail: "Failed to enter voice mode",
   disabled: "Voice mode disabled (plugin enabled=false)",
@@ -2767,7 +2735,7 @@ var en = {
   holdTrimmedNotice: "Hold-to-talk exceeded about 48 s: only the last part was recognised (earlier audio was dropped)",
   utteranceTooLong: "That utterance was too long (over the per-utterance limit, about a minute): skipped \u2014 please speak it again in shorter parts",
   interruptedNotice: "Playback interrupted \u2014 go ahead",
-  senseDegradedNotice: "Final-pass model failed to load; temporarily using the backup recogniser (accuracy may drop slightly)",
+  retranscribeFallbackNotice: "Second-pass recognition failed. Using the streaming transcript.",
   partialFail: "Live captions temporarily unavailable (recognition channel error, retrying)",
   detectFail: "Break-in detection temporarily unavailable (detect channel error, retrying)",
   sseReconnect: "State sync disconnected, reconnecting\u2026",
@@ -2833,8 +2801,6 @@ var en = {
   descOpenaiApiKey: "The key stays on the host (0600 settings file); it is never sent back to the browser and never logged. Empty = use the profile openaiTts.apiKeys[preset]/apiKey; a value here overrides it",
   openaiApiKeysLabel: "Per-preset keys (follow the preset)",
   descOpenaiApiKeys: "One key per online preset: whichever preset is selected uses its own key. Empty entries fall back to the global key above, then the profile. Host-side only",
-  mimoApiKeyLabel: "MiMo API key",
-  descMimoApiKey: "Xiaomi MiMo key (sent as the api-key header, not Bearer). Host-side only; empty = use the profile mimoTts.apiKey",
   secretSaved: "Saved",
   secretSaveFailed: "Save failed: the host did not accept it (check for policy restrictions)",
   secretKeep: "Saved (leave empty to keep)",
@@ -2879,17 +2845,13 @@ var en = {
   voicePrev: "Previous voice",
   voiceNext: "Next voice",
   descVoice: "Edge cloud voices (auto-loads all Microsoft voices; common Chinese voices pinned on top; \u25C0\u25B6 or dropdown; custom ShortName allowed)",
-  descVoiceLocal: "Local voice (vits, all 5 speakers listed; dropdown or \u25C0\u25B6; no custom needed)",
-  descTtsEngine: "Local VITS (Chinese only) / Local Kokoro (Chinese + English) / Edge cloud (most natural, text sent to Microsoft) / OpenAI-compatible server (self-hosted or hosted, text sent to the configured URL) / Xiaomi MiMo (TTS series free for a limited time, text sent to Xiaomi)",
-  engineVits: "Local VITS",
-  engineKokoro: "Local Kokoro",
+  descTtsEngine: "Local models synthesize on this computer. Edge Cloud sends the read-aloud text to Microsoft. OpenAI Compatible sends it to the configured endpoint.",
+  engineKokoro: "Kokoro FP32",
+  engineLocal: "Local models",
   engineEdge: "Edge cloud",
   engineOpenai: "OpenAI-compatible",
-  engineMimo: "Xiaomi MiMo",
   descVoiceOpenai: "Pick the online preset above first, then pick a voice from that service list below; for a custom endpoint, empty means the server default voice. A typed value overrides the list",
-  descVoiceMimo: "MiMo preset voice id (empty = mimoTts.voice from the config, default mimo_default). Presets: mimo_default, Mia, Chloe, Milo, Dean, plus four Chinese-named voices (Bingtang/Moli/Suda/Baihua) \u2014 enter them by their native Chinese names as listed on the MiMo docs",
   engineRemoteDown: "server unavailable",
-  errMimoKeyMissing: "MiMo API key is not configured: enter it in this settings card or set mimoTts.apiKey in the profile",
   engineUnavailableShort: "Unavailable",
   errOpenaiConfigMissing: "Endpoint is not configured yet: pick a provider under Online preset (usually only the key is needed), or choose Custom and fill the endpoint and model",
   engineMissingKey: "API key missing",
@@ -2904,7 +2866,7 @@ var en = {
   segTuning: "Tuning & troubleshooting",
   segReplacements: "Corrections",
   errApiKeyMissingHint: "Read-aloud requires an API key: fill the key above and click Test read-aloud, or switch to a local engine",
-  ttsKeyMissingNotice: "Online read-aloud has no API key: recognition and captions work, but speech will fail. Fill the key under Settings \u2192 Voice mode, or switch to a local engine (Edge / local VITS / Kokoro)",
+  ttsKeyMissingNotice: "Online read-aloud has no API key: recognition and captions work, but speech will fail. Fill the key under Settings \u2192 Voice mode, or select Edge Cloud or Local Models",
   ttsProbeAuthFail: "The service rejected read-aloud (usually a missing or invalid API key): fill or update the key under Settings \u2192 Voice mode, or switch to a local engine",
   previewAuth: "The server rejected authentication: API key missing or invalid",
   errRemoteTts: "The TTS server is unreachable, failing or too slow; the local fallback reads aloud meanwhile if one is configured",
@@ -2948,16 +2910,25 @@ var en = {
   unitDb: "dB",
   descSilence: "Silence pause before a sentence is committed (default 500 ms; at least 250 ms of speech required, guards against noise triggers)",
   descIdle: "Auto-exit voice mode after idle minutes (default 5; a 30-second countdown warning appears before exit)",
-  descModelHost: "ASR model download source (official source / mirror, or any custom URL)",
+  descModelHost: "Download source for VAD and local TTS (official source / mirror, or any custom URL)",
   descAutoSend: "Auto-send once quiet (consecutive segments join into one message; off = draft only; holding Ctrl while speaking sends immediately; in hold mode, releasing sends)",
   descAutoSendDelay: "Extra time in milliseconds after the transcript is finalized before auto-send. Set to 0 to skip this wait. Applies the next time voice mode is entered.",
   // 批 7N 重做 5/5：clarify that toggling takes effect on next session entry (not the current one).
   descAutoResume: "Auto-resume voice mode when switching back to the last voice session (default off; takes effect on next session entry \u2014 auto-enters voice mode and restores the last session; when disabled, you must press Ctrl+Shift+V to re-enter)",
   descSpokenFormat: "Inject spoken-format prompt into voice replies (colloquial, short sentences, no Markdown; default on, live)",
-  descSenseVoice: "Recognition mode: on = accurate mode (SenseVoice finalization with punctuation + ITN; long utterances may take seconds on CPU); off = fast mode (streaming result finalized directly, skips the 228 MB re-transcription model, slightly less accurate)",
+  descAsrModel: "All models show text as you speak and use the current auto-send settings when you pause. Qwen3-ASR requires an Apple Silicon Mac with uv. Re-enter voice mode to apply. DeepSeek can stay open.",
+  descRetranscribe: "Off by default. The selected Qwen3-ASR model re-transcribes the complete utterance at the end. This can add latency.",
+  asrModelLabel: "Speech recognition model",
+  asrQwen: "Qwen3-ASR 0.6B 8-bit (streaming)",
+  asrQwenLarge: "Qwen3-ASR 1.7B 8-bit (streaming)",
+  qwenUnsupported: "Qwen3-ASR (MLX) requires an Apple Silicon Mac host.",
+  qwenNeedsUv: "Install uv on the Mac running DeepSeek, then return here.",
+  qwenIdle: "Python and model files are needed for the first run.",
+  qwenLoading: "Preparing Qwen3-ASR. The first download may take a few minutes.",
+  qwenFailed: "Qwen3-ASR could not start. Check your connection and retry.",
+  qwenPrepare: "Prepare model",
   recognizingSec: "Recognizing\u2026 {sec}s",
   descToolBeep: "Tool-call beep (default off): beep when the agent is thinking/calling tools; keep off if it annoys you",
-  descSenseITN: "SenseVoice number/date/format normalization (default on; turn off to keep raw spoken form)",
   descCaptionFontSize: "Caption font size (Small 12 / Standard 14 / Large 18 / X-Large 24 px; default Small matches current behavior)",
   descCaptionMaxWidth: "Caption width (50vw / 70vw / 90vw; default 70vw; capped at 30vh height so multi-line 24px never overlaps the input box)",
   captionSizeS: "S",
@@ -3015,7 +2986,7 @@ var en = {
   descWakeWord: 'Wake word (default off; e.g. "Hey D"): recognition starts only after you say it, to avoid accidental triggers. You may say it together with your command ("Hey D, check the weather" \u2014 the wake word is stripped and never sent); it must be repeated after each utterance split or barge-in; inactive in hold-to-talk mode (in manual barge-in or when detect falls back to manual, the wake word still works when idle while playback requires holding mic/Ctrl to interrupt). Fault-tolerant matching (homophones / leading fillers); 3-4 characters recommended; not a dedicated KWS engine \u2014 noisy environments may delay or falsely trigger',
   wakePlaceholder: "e.g. Hey D",
   settingsCardDesc: "Local recognition plus sentence-by-sentence read-aloud; speak to interrupt. Four sections: voice input, read aloud, display & interaction, advanced. Changes apply instantly.",
-  settingsEffectiveNote: "When settings apply, in four tiers: \u2460 immediately \u2014 engine / voice / rate / Kokoro model precision (immediate when cached, else next download) / spoken format (applies to later replies) / read replies / status bar / caption overlay / model mirror (next download attempt); \u2461 next recognition \u2014 finalization re-transcription (SenseVoice) / ITN; \u2462 next utterance \u2014 silence threshold (endpoint); \u2463 next time you enter voice mode \u2014 interrupt sensitivity / barge-in mode / echo gate / shortcut / auto-send / auto-send delay / auto-resume / interaction mode / wake word / tool beep / caption font / caption width / backchannel yielding / yield window / barge-in salvage / LLM correction / idle timeout. Items that take effect next time you enter voice mode are listed at the top of this card with their current effective values.",
+  settingsEffectiveNote: "When settings apply, in four tiers: \u2460 immediately \u2014 engine / voice / rate / spoken format (applies to later replies) / read replies / status bar / caption overlay / model mirror (next download attempt); \u2461 next recognition \u2014 second-pass recognition; \u2462 next utterance \u2014 silence threshold (endpoint); \u2463 next time you enter voice mode \u2014 speech recognition model / interrupt sensitivity / barge-in mode / echo gate / shortcut / auto-send / auto-send delay / auto-resume / interaction mode / wake word / tool beep / caption font / caption width / backchannel yielding / yield window / barge-in salvage / LLM correction / idle timeout. Items that take effect next time you enter voice mode are listed at the top of this card with their current effective values.",
   effectivePending: "{count} change(s) will apply next time you enter voice mode: {items}",
   valueOn: "On",
   valueOff: "Off",
@@ -3032,10 +3003,7 @@ var en = {
   telFirstChunk: "1st chunk",
   telFirstPlayed: "1st audio",
   modelsTitle: "Voice models",
-  modelsDisabled: "off (enable in settings)",
-  modelStreamingAsr: "Streaming ASR",
   modelVad: "Endpoint VAD",
-  modelSense: "Finalize",
   modelsReady: "Ready",
   modelsDownloading: "{file} {percent}%",
   modelsFail: "Download failed (auto-retry in {sec}s)",
@@ -3048,18 +3016,15 @@ var en = {
   engineLoading: "loading\u2026",
   engineReady: "ready",
   engineError: "failed",
-  errKokoroNeedsNode: "Local Kokoro cannot run directly inside the official desktop app (Electron): install Node.js >= 18 on PATH (or set DSHVM_NODE to its path), or switch the read-aloud engine to Edge / local VITS.",
+  errKokoroNeedsNode: "Local Kokoro cannot run directly inside the official desktop app (Electron): install Node.js >= 18 on PATH (or set DSHVM_NODE to its path), or switch the read-aloud engine to Edge.",
   ttsModelsMissing: "local models missing",
   ttsDownload: "Download",
   ttsDelete: "Delete",
   ttsDownloading: "Downloading\u2026",
   ttsDeleting: "Deleting\u2026",
   ttsDownloadHint: "Download this engine's local model; becomes ready immediately after",
-  dataFlowHint: "Data flow: ASR recognition (zipformer2+SenseVoice) is always local; TTS playback depends on engine (edge=Microsoft cloud, openai/mimo=third-party cloud, vits/kokoro=local)",
+  dataFlowHint: "Data flow: ASR recognition is always local; TTS playback depends on engine (edge=Microsoft cloud, openai=configured endpoint, kokoro=local)",
   ttsDeleteHint: "Delete local models (frees space; auto re-downloads on next use)",
-  kokoroModelInt8: "int8 (smaller)",
-  kokoroModelFp32: "fp32 (default)",
-  descKokoroModel: "Kokoro model precision: int8 is smaller/faster (CPU server or low bandwidth); fp32 is the default and sounds better but ~311MB and slower (GPU or large memory). Both share the same 103 voices; switches live.",
   secRead: "Reading & voice",
   secInterrupt: "Interrupt & silence",
   secInteraction: "Interaction",
@@ -3067,7 +3032,6 @@ var en = {
   secModel: "Model & mirror",
   telTotal: "total",
   // 字段标题（Row 标题）：settings-form 经 tr(`${name}Label`) 取值，zh/en 均为正式文案。
-  senseITNLabel: "Inverse text normalization",
   captionFontSizeLabel: "Caption size",
   captionMaxWidthLabel: "Caption width",
   backchannelYieldLabel: "Short-reply yielding",
@@ -3087,7 +3051,6 @@ var en = {
   autoResumeHint: '"Auto-resume" = when enabled, switching back to your last voice session auto-enters voice mode and restores the session; when disabled, press Ctrl+Shift+V to re-enter',
   // —— i18n completion (field labels / voice descriptors / error-code copy / preview categories) ——
   ttsEngineLabel: "Read-aloud engine",
-  kokoroModelLabel: "Kokoro model precision",
   voiceLabel: "Voice",
   rateLabel: "Speed",
   interruptLevelLabel: "Interrupt sensitivity",
@@ -3100,7 +3063,7 @@ var en = {
   autoSendLabel: "Auto-send",
   autoSendDelayMsLabel: "Auto-send delay (ms)",
   autoResumeLabel: "Auto-resume",
-  senseVoiceLabel: "Re-transcribe on finalize",
+  retranscribeLabel: "Re-transcribe after speaking",
   spokenFormatLabel: "Spoken-style prompt",
   silenceMsLabel: "Silence pause",
   idleTimeoutMinutesLabel: "Idle timeout",
@@ -3513,25 +3476,32 @@ function formatShortcutForDisplay(raw, isMac) {
   return mapped.join(isMac ? " + " : "+");
 }
 
+// src/voice-defaults.ts
+var DEFAULT_SILENCE_MS = 500;
+var AUTO_SEND_DELAY = { defaultMs: 20, minMs: 0, maxMs: 5e3 };
+var DEFAULT_TTS_ENGINE = "edge";
+var DEFAULT_EDGE_VOICE = "zh-CN-XiaoxiaoNeural";
+var DEFAULT_KOKORO_VOICE = "zf_xiaobei";
+var ASR_MODELS = ["qwen3-asr", "qwen3-asr-1.7b"];
+var DEFAULT_ASR_MODEL = "qwen3-asr-1.7b";
+var DEFAULT_RETRANSCRIBE = false;
+var isAsrModel = (value) => ASR_MODELS.some((model) => model === value);
+
 // src/engine-kind.ts
-var TTS_ENGINE_KINDS2 = ["vits", "kokoro", "edge", "openai", "mimo"];
-var DSH_TO_CORE_TTS = {
-  vits: "vits-wasm",
-  kokoro: "kokoro-daemon",
-  openai: "openai-compat",
-  mimo: "mimo"
-};
-function toCoreTtsKind(value) {
-  return typeof value === "string" && Object.hasOwn(DSH_TO_CORE_TTS, value) ? DSH_TO_CORE_TTS[value] : void 0;
-}
-function asTtsEngineKind2(value) {
-  return TTS_ENGINE_KINDS2.includes(value) ? value : "vits";
+var LOCAL_ENGINE_KINDS = ["kokoro"];
+var CLOUD_ENGINE_KINDS = ["edge", "openai"];
+var TTS_ENGINE_KINDS = [...LOCAL_ENGINE_KINDS, ...CLOUD_ENGINE_KINDS];
+function asTtsEngineKind(value) {
+  return TTS_ENGINE_KINDS.find((kind) => kind === value) ?? "kokoro";
 }
 function isCloudEngine(value) {
-  return value === "edge" || isCloudTtsEngine(toCoreTtsKind(value));
+  return CLOUD_ENGINE_KINDS.some((kind) => kind === value);
+}
+function isLocalEngine(value) {
+  return LOCAL_ENGINE_KINDS.some((kind) => kind === value);
 }
 function isThirdPartyEngine(value) {
-  return isThirdPartyTtsEngine(toCoreTtsKind(value));
+  return value === "openai";
 }
 
 // src/voice-resolution.ts
@@ -3553,13 +3523,6 @@ function getRuntimeBoot() {
 
 // src/speech-playback.ts
 var MAX_PLAYBACK_SENTENCES = 512;
-
-// src/voice-defaults.ts
-var DEFAULT_SILENCE_MS = 500;
-var AUTO_SEND_DELAY = { defaultMs: 20, minMs: 0, maxMs: 5e3 };
-var DEFAULT_TTS_ENGINE = "edge";
-var DEFAULT_EDGE_VOICE = "zh-CN-XiaoxiaoNeural";
-var DEFAULT_KOKORO_MODEL = "fp32";
 
 // src/settings-form.tsx
 var React = __toESM(require("react"), 1);
@@ -3588,9 +3551,6 @@ function edgeCommonOptions() {
     v: o.v,
     label: [name(o), genderWord(o.gender), t(ACCENT_KEY[o.accent])].join(SEP)
   }));
-}
-function vitsOptions() {
-  return VITS_SPEAKERS.map((s) => ({ v: s.name, label: [name(s), genderWord(s.gender)].join(SEP) }));
 }
 function kokoroOption(sid) {
   const style = KOKORO_POPULAR_MALE[sid];
@@ -3634,6 +3594,7 @@ function voiceLangHint(engine, voice) {
 
 // src/effective-pending.ts
 var NEXT_ENTRY_FIELD_SPECS = [
+  { key: "asrModel", label: "asrModelLabel" },
   { key: "interruptLevel", label: "interruptLevelLabel" },
   { key: "bargeInMode", label: "bargeInModeLabel" },
   { key: "echoGateDb", label: "echoGateDbLabel" },
@@ -4767,14 +4728,10 @@ function CheckRow({
   ] });
 }
 var ENGINE_DEFAULT_VOICE = {
-  // 与 host 侧引擎 defaultVoice 对齐（VITS suyingxue / Kokoro zf_xiaobei），
-  // 避免「config 直连」与「面板切引擎」落到不同默认音色。
-  vits: "suyingxue",
-  kokoro: "zf_xiaobei",
+  kokoro: DEFAULT_KOKORO_VOICE,
   edge: DEFAULT_EDGE_VOICE,
   // 空 = 用配置里的 openaiTts.voice（服务端音色名各家不同，没有通用默认）。
-  openai: "",
-  mimo: "mimo_default"
+  openai: ""
 };
 var PRESET_NOTE = {
   "siliconflow-cosyvoice2": () => t("presetCosyNote"),
@@ -6272,7 +6229,12 @@ function Row({ name: name2, desc, children }) {
     showDesc && hasDesc ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { id: descId, style: { ...setHint, gridColumn: "1 / -1", minWidth: 0 }, children: desc }) : null
   ] });
 }
+var ASR_MODEL_LABELS = {
+  "qwen3-asr": () => t("asrQwen"),
+  "qwen3-asr-1.7b": () => t("asrQwenLarge")
+};
 var NEXT_ENTRY_FMT = {
+  asrModel: (v) => ASR_MODEL_LABELS[isAsrModel(v) ? v : DEFAULT_ASR_MODEL](),
   interruptLevel: (v) => t(v === 1 ? "sev1" : v === 2 ? "sev2" : "sev0"),
   bargeInMode: (v) => t(v === "auto" ? "bargeInAuto" : v === "manual" ? "bargeInManual" : "bargeInDetect"),
   echoGateDb: (v) => `${v} ${t("unitDb")}`,
@@ -6404,16 +6366,18 @@ function SegGroup({
   field,
   value,
   options,
-  onSelect
+  onSelect,
+  select
 }) {
   return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { role: "group", "aria-label": t(`${field}Label`), style: setSeg, children: options.map((o) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
     "button",
     {
       type: "button",
       style: setSegBtn(value === o.v),
+      disabled: o.disabled,
       "aria-pressed": value === o.v,
       onClick: () => {
-        void Promise.resolve(score.set(field, o.v)).then((ok) => {
+        void Promise.resolve(select ? select(o.v) : score.set(field, o.v)).then((ok) => {
           if (ok !== false) onSelect?.(o.v);
         });
       },
@@ -6423,11 +6387,9 @@ function SegGroup({
   )) });
 }
 var ENGINE_NAME = {
-  vits: () => t("engineVits"),
   kokoro: () => t("engineKokoro"),
   edge: () => t("engineEdge"),
-  openai: () => t("engineOpenai"),
-  mimo: () => t("engineMimo")
+  openai: () => t("engineOpenai")
 };
 function engineBadge(engine) {
   if (engine === "edge") return t("engineBadgeCloud");
@@ -6435,7 +6397,6 @@ function engineBadge(engine) {
   return t("engineBadgeLocal");
 }
 function engineDownText(errorCode, engine) {
-  if (errorCode === "mimo_not_configured") return t("errMimoKeyMissing");
   if (errorCode === "openai_not_configured") return t("errOpenaiConfigMissing");
   if (isThirdPartyEngine(engine)) return t("engineRemoteDown");
   return t("engineError");
@@ -6447,7 +6408,7 @@ function EngineStatusInline({ onSwitchLocal }) {
   const [actError, setActError] = (0, import_react2.useState)(null);
   const tts = st?.tts;
   if (!tts) return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, {});
-  const engineName = ENGINE_NAME[tts.engine]();
+  const engineName = ENGINE_NAME[asTtsEngineKind(tts.engine)]();
   const isLocal = !!tts.local;
   const localReady = isLocal ? !!tts.local?.ready : false;
   let statusText;
@@ -6527,7 +6488,7 @@ function EngineStatusInline({ onSwitchLocal }) {
     ),
     actError ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { role: "status", "aria-live": "polite", style: { fontSize: 11, color: "var(--dsw-alias-state-error-primary)", flexBasis: "100%" }, children: actError }) : null,
     tts.error && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { style: { fontSize: 11, color: "var(--dsw-alias-state-error-primary)", flexBasis: "100%" }, children: tts.keyRequired && tts.keyPresent === false ? t("errApiKeyMissingHint") : tts.errorCode === "kokoro_needs_node" ? t("errKokoroNeedsNode") : tts.errorCode === "mimo_not_configured" ? t("errMimoKeyMissing") : tts.errorCode === "openai_not_configured" ? t("errOpenaiConfigMissing") : isThirdPartyEngine(tts.engine) ? t("errRemoteTts") : t("engineError") }),
+      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { style: { fontSize: 11, color: "var(--dsw-alias-state-error-primary)", flexBasis: "100%" }, children: tts.keyRequired && tts.keyPresent === false ? t("errApiKeyMissingHint") : tts.errorCode === "kokoro_needs_node" ? t("errKokoroNeedsNode") : tts.errorCode === "openai_not_configured" ? t("errOpenaiConfigMissing") : isThirdPartyEngine(tts.engine) ? t("errRemoteTts") : engineDownText(tts.errorCode, tts.engine) }),
       !isLocal && onSwitchLocal ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
         "button",
         {
@@ -6547,6 +6508,44 @@ function EngineStatusInline({ onSwitchLocal }) {
         }
       ) : null
     ] })
+  ] });
+}
+function QwenModelStatus({ model }) {
+  const snapshot2 = useModelsStatus();
+  const [starting, setStarting] = (0, import_react2.useState)(false);
+  const [failed, setFailed] = (0, import_react2.useState)(false);
+  const state = snapshot2?.qwenModels?.[model]?.state ?? (model === "qwen3-asr" ? snapshot2?.qwen?.state : void 0);
+  if (!state) return null;
+  const messages = {
+    unsupported: t("qwenUnsupported"),
+    "missing-uv": t("qwenNeedsUv"),
+    idle: t("qwenIdle"),
+    loading: t("qwenLoading"),
+    ready: t("modelsReady"),
+    error: t("qwenFailed")
+  };
+  const prepare = async () => {
+    setStarting(true);
+    setFailed(false);
+    try {
+      const res = await fetch(location.origin + BASE_PATH + "/models/retry", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ kind: "qwen", model }),
+        signal: AbortSignal.timeout(8e3)
+      });
+      const result = res.ok && (await res.json()).ok;
+      setFailed(!result);
+      await pollModelsStatusOnce();
+    } catch {
+      setFailed(true);
+    } finally {
+      setStarting(false);
+    }
+  };
+  return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, fontSize: 12, color: t2.term }, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { role: "status", children: failed && state !== "ready" && state !== "loading" ? t("qwenFailed") : messages[state] }),
+    state === "idle" || state === "error" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", { type: "button", style: setSegBtn(false), onClick: () => void prepare(), disabled: starting, children: starting ? t("modelsRetrying") : t("qwenPrepare") }) : null
   ] });
 }
 function ModelStatusView() {
@@ -6622,24 +6621,7 @@ function ModelStatusView() {
             "%"
           ] })
         ] }),
-        mkRow(
-          t("modelStreamingAsr"),
-          { ready: !!st?.asr?.ready, size: st?.asr?.files?.reduce((a, f) => a + f.size, 0) ?? 0, failLatchMs: st?.asr?.failLatchMs ?? 0 },
-          "asr",
-          anyDownloading ? st.progress : null
-        ),
         mkRow(t("modelVad"), { ready: !!st?.vad?.ready, size: st?.vad?.size ?? 0, failLatchMs: st?.vad?.failLatchMs ?? 0 }, "vad", anyDownloading ? st.progress : null),
-        mkRow(
-          t("modelSense"),
-          {
-            ready: !!st?.sense?.ready,
-            size: st?.sense?.size ?? 0,
-            failLatchMs: st?.sense?.enabled ? st?.sense?.failLatchMs ?? 0 : 0,
-            disabledText: st?.sense?.enabled ? void 0 : t("modelsDisabled")
-          },
-          "sense",
-          anyDownloading ? st.progress : null
-        ),
         actionError ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { role: "status", "aria-live": "polite", style: { fontSize: 12, color: "var(--dsw-alias-state-error-primary)", lineHeight: "18px", padding: "2px 0" }, children: actionError }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { style: { fontSize: 11.5, color: t2.term, lineHeight: "17px", paddingTop: 6 }, children: t("modelsHint") })
       ]
@@ -6662,7 +6644,7 @@ function VoiceSettingsCard({
   );
   const value = snap?.value ?? {};
   const unavailable = snap?.status === "unavailable" || snap?.status === "error";
-  const [secretKeys, setSecretKeys] = (0, import_react2.useState)({ openaiApiKey: false, mimoApiKey: false, openaiApiKeys: {}, fromConfig: { openaiApiKey: false, mimoApiKey: false, openaiApiKeys: {} } });
+  const [secretKeys, setSecretKeys] = (0, import_react2.useState)({ openaiApiKey: false, openaiApiKeys: {}, fromConfig: { openaiApiKey: false, openaiApiKeys: {} } });
   const boolMap = (v) => {
     if (v === null || typeof v !== "object" || Array.isArray(v)) return {};
     const out = {};
@@ -6676,11 +6658,9 @@ function VoiceSettingsCard({
       if (data?.keys) {
         setSecretKeys({
           openaiApiKey: Boolean(data.keys.openaiApiKey),
-          mimoApiKey: Boolean(data.keys.mimoApiKey),
           openaiApiKeys: boolMap(data.keys.openaiApiKeys),
           fromConfig: {
             openaiApiKey: Boolean(data.keysFromConfig?.openaiApiKey),
-            mimoApiKey: Boolean(data.keysFromConfig?.mimoApiKey),
             openaiApiKeys: boolMap(data.keysFromConfig?.openaiApiKeys)
           }
         });
@@ -6699,7 +6679,7 @@ function VoiceSettingsCard({
   (0, import_react2.useEffect)(() => {
     refreshSecretKeys();
   }, [value.ttsEngine]);
-  const engine = asTtsEngineKind2(value.ttsEngine ?? DEFAULT_TTS_ENGINE);
+  const engine = asTtsEngineKind(value.ttsEngine ?? DEFAULT_TTS_ENGINE);
   const [edgeRaw, setEdgeRaw] = (0, import_react2.useState)(null);
   (0, import_react2.useEffect)(() => {
     if (engine !== "edge") return;
@@ -6712,7 +6692,7 @@ function VoiceSettingsCard({
     };
   }, [engine]);
   const presetVoiceList = engine === "openai" && typeof value.openaiPreset === "string" && value.openaiPreset ? hostPresets?.[value.openaiPreset]?.voices ?? [] : [];
-  const voiceOptions = engine === "edge" ? edgeRaw ? edgeAllOptions(edgeRaw, activeLocale()) : edgeCommonOptions() : engine === "kokoro" ? kokoroOptions() : engine === "openai" ? presetVoiceList.map((v) => ({ v, label: presetVoiceLabel(v) })) : engine === "mimo" ? [...MIMO_VOICES].map((v) => ({ v, label: v })) : vitsOptions();
+  const voiceOptions = engine === "edge" ? edgeRaw ? edgeAllOptions(edgeRaw, activeLocale()) : edgeCommonOptions() : engine === "openai" ? presetVoiceList.map((v) => ({ v, label: presetVoiceLabel(v) })) : kokoroOptions();
   const switchPreset = (next) => {
     const list = hostPresets?.[next]?.voices;
     const cur = String(value.voice ?? "").trim();
@@ -6721,10 +6701,11 @@ function VoiceSettingsCard({
       if (Array.isArray(list) && cur !== "" && !list.includes(cur)) void scope.set("voice", "");
     });
   };
-  const switchToLocalKokoro = () => {
-    void Promise.resolve(scope.set("ttsEngine", "kokoro")).then((ok) => {
-      if (ok !== false) void scope.set("voice", ENGINE_DEFAULT_VOICE["kokoro"] ?? "zf_xiaobei");
-    });
+  const localEngine = isLocalEngine(engine);
+  const switchTtsEngine = async (next) => {
+    if (next === engine) return;
+    const ok = await scope.set("ttsEngine", next);
+    if (ok !== false) await scope.set("voice", ENGINE_DEFAULT_VOICE[next]);
   };
   const curPresetId = typeof value.openaiPreset === "string" ? value.openaiPreset : "";
   const isKnownOpenaiPreset = hostPresets !== null && curPresetId !== "" && curPresetId !== "custom" && Object.hasOwn(hostPresets, curPresetId);
@@ -6899,35 +6880,13 @@ function VoiceSettingsCard({
             {
               score: scope,
               field: "ttsEngine",
-              value: engine,
-              options: TTS_ENGINE_KINDS2.map((k) => ({ v: k, label: ENGINE_NAME[k]() })),
-              onSelect: (v) => {
-                if (v !== engine) {
-                  void scope.set("voice", ENGINE_DEFAULT_VOICE[String(v)] ?? "zh-CN-XiaoxiaoNeural");
-                }
-              }
-            }
-          ) }),
-          engine === "kokoro" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Row, { name: "kokoroModel", desc: t("descKokoroModel"), children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-            SegGroup,
-            {
-              score: scope,
-              field: "kokoroModel",
-              value: value.kokoroModel ?? DEFAULT_KOKORO_MODEL,
+              value: localEngine ? "local" : engine,
               options: [
-                { v: "int8", label: t("kokoroModelInt8") },
-                { v: "fp32", label: t("kokoroModelFp32") }
-              ]
-            }
-          ) }),
-          engine === "mimo" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Row, { name: "mimoApiKey", desc: t("descMimoApiKey"), children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-            SecretField,
-            {
-              score: scope,
-              field: "mimoApiKey",
-              saved: secretKeys.mimoApiKey,
-              configOnly: secretKeys.fromConfig.mimoApiKey,
-              onChanged: refreshSecretKeys
+                { v: "local", label: t("engineLocal") },
+                { v: "edge", label: ENGINE_NAME.edge() },
+                { v: "openai", label: ENGINE_NAME.openai() }
+              ],
+              select: (v) => switchTtsEngine(v === "local" ? "kokoro" : asTtsEngineKind(v))
             }
           ) }),
           engine === "openai" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
@@ -7013,7 +6972,7 @@ function VoiceSettingsCard({
             Row,
             {
               name: "voice",
-              desc: (engine === "edge" ? t("descVoice") : engine === "kokoro" ? t("descVoiceKokoro") : engine === "openai" ? t("descVoiceOpenai") : engine === "mimo" ? t("descVoiceMimo") : t("descVoiceLocal")) + voiceLangHint(engine, String(value.voice ?? "")),
+              desc: (engine === "edge" ? t("descVoice") : engine === "openai" ? t("descVoiceOpenai") : t("descVoiceKokoro")) + voiceLangHint(engine, String(value.voice ?? "")),
               children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
                 VoiceSelect,
                 {
@@ -7052,14 +7011,14 @@ function VoiceSettingsCard({
                 minWidth: 0
               },
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)(EngineStatusInline, { onSwitchLocal: switchToLocalKokoro }),
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)(EngineStatusInline, { onSwitchLocal: () => void switchTtsEngine("kokoro") }),
                 /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
                   SelfTestSection,
                   {
                     voice: effectiveVoice() || ENGINE_DEFAULT_VOICE[engine] || "",
                     rate: Number(value.rate ?? 1.1),
                     engine,
-                    onSwitchLocal: switchToLocalKokoro
+                    onSwitchLocal: () => void switchTtsEngine("kokoro")
                   }
                 )
               ]
@@ -7102,8 +7061,23 @@ function VoiceSettingsCard({
         ] }) : null,
         tab === "advanced" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { role: "tabpanel", "aria-label": t("segAdvanced"), children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(GroupTitle, { first: true, children: t("secRecognition") }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Row, { name: "senseVoice", desc: t("descSenseVoice"), children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CheckRow, { field: "senseVoice", checked: value.senseVoice !== false, score: scope }) }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Row, { name: "senseITN", desc: t("descSenseITN"), children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CheckRow, { field: "senseITN", checked: value.senseITN !== false, score: scope }) }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(Row, { name: "asrModel", desc: t("descAsrModel"), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              SegGroup,
+              {
+                field: "asrModel",
+                score: scope,
+                value: value.asrModel ?? DEFAULT_ASR_MODEL,
+                options: ASR_MODELS.map((model) => ({
+                  v: model,
+                  label: ASR_MODEL_LABELS[model](),
+                  disabled: headStatus?.qwen?.state === "unsupported"
+                }))
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)(QwenModelStatus, { model: isAsrModel(value.asrModel) ? value.asrModel : DEFAULT_ASR_MODEL }, String(value.asrModel))
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Row, { name: "retranscribe", desc: t("descRetranscribe"), children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CheckRow, { field: "retranscribe", checked: value.retranscribe === true, score: scope }) }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Row, { name: "spokenFormat", desc: t("descSpokenFormat"), children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CheckRow, { field: "spokenFormat", checked: value.spokenFormat !== false, score: scope }) }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Row, { name: "llmCorrect", desc: t("descLlmCorrect"), children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CheckRow, { field: "llmCorrect", checked: value.llmCorrect === true, score: scope }) }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(GroupTitle, { children: t("segTuning") }),
@@ -7350,7 +7324,7 @@ function telemetryDeltas(tel) {
   }
   return out;
 }
-var BUILD_TAG = "4ee1291";
+var BUILD_TAG = "88bd061";
 var TELEMETRY_FLAG = "dsh-voice-mode.telemetry";
 var telemetryEnabled = (() => {
   try {
@@ -7930,8 +7904,8 @@ function createVoiceBus(basePath = BASE_PATH2, ctx) {
     llmCorrect: false,
     yieldMs: 1500,
     // 批 B：5 ASR 字段默认值，与 src/index.ts VOICE_SETTINGS_DEFAULTS 对齐（plan §12 批 B 周全修复）。
-    senseITN: true,
-    senseVoice: true
+    asrModel: DEFAULT_ASR_MODEL,
+    retranscribe: DEFAULT_RETRANSCRIBE
   };
   let noticeTimer = null;
   let captionLingerTimer = null;
@@ -8334,9 +8308,8 @@ function createVoiceBus(basePath = BASE_PATH2, ctx) {
     source.addEventListener("asr-notice", (e) => {
       try {
         const p = JSON.parse(e.data);
-        if (!activeSessionId) return;
-        if (p.code === "sense_degraded") {
-          busApi.setNotice(t("senseDegradedNotice"));
+        if (activeSessionId && p.sessionId === activeSessionId && p.code === "retranscribe_failed") {
+          busApi.setNotice(t("retranscribeFallbackNotice"));
         }
       } catch {
       }
@@ -9090,9 +9063,8 @@ function MicButton({
     bargeInSalvage: true,
     llmCorrect: false,
     yieldMs: 1500,
-    // 批 B：5 ASR 字段默认值，与 src/index.ts VOICE_SETTINGS_DEFAULTS 对齐（plan §12 批 B 周全修复）。
-    senseITN: true,
-    senseVoice: true
+    asrModel: DEFAULT_ASR_MODEL,
+    retranscribe: DEFAULT_RETRANSCRIBE
   };
   const hiddenPausesVoice = () => typeof document !== "undefined" && document.hidden && (bootNow().mode !== "toggle" || location.protocol !== "dsh-app:");
   useVoiceCss();
@@ -9143,10 +9115,9 @@ function MicButton({
         llmCorrect: c.llmCorrect === true,
         // 批 G 任务 3：让位窗口时长（500-3000ms）；类型校验严格 + 默认值兜底。
         yieldMs: typeof c.yieldMs === "number" && c.yieldMs >= 500 && c.yieldMs <= 3e3 ? c.yieldMs : 1500,
-        // 批 B：5 ASR 字段透传（host /config handler 在 c2120d9 已透传 4 字段，本批补 senseVoice + 客户端白名单对齐）。
         // 类型校验严格 + 默认值兜底，与 src/index.ts VOICE_SETTINGS_DEFAULTS 对齐（plan §12 批 B 周全修复）。
-        senseITN: c.senseITN === false ? false : true,
-        senseVoice: c.senseVoice === false ? false : true,
+        asrModel: isAsrModel(c.asrModel) ? c.asrModel : DEFAULT_ASR_MODEL,
+        retranscribe: c.retranscribe === true,
         // P1-2：引擎/预设透传（探针用；不改既有行为，缺省 undefined 时探针退回设置快照）。
         ttsEngine: c.ttsEngine,
         openaiPreset: typeof c.openaiPreset === "string" ? c.openaiPreset : "",
@@ -10875,7 +10846,7 @@ function VoiceStatusBar({ bus, sessionId }) {
     const lines = [
       `dsh-voice-mode build=${BUILD_TAG}`,
       `state=${b.ui.state}${b.ui.error ? " error=" + b.ui.error : ""}${b.ui.sseDown ? " sse=down" : ""}`,
-      boot ? `settings silenceMs=${boot.silenceMs} senseVoice=${boot.senseVoice} llmCorrect=${boot.llmCorrect} bargeInSalvage=${boot.bargeInSalvage} mode=${boot.mode} wakeWord=${boot.wakeWord ? "set" : "none"}` : "settings=unavailable",
+      boot ? `settings silenceMs=${boot.silenceMs} retranscribe=${boot.retranscribe} llmCorrect=${boot.llmCorrect} bargeInSalvage=${boot.bargeInSalvage} mode=${boot.mode} wakeWord=${boot.wakeWord ? "set" : "none"}` : "settings=unavailable",
       // telemetry 存的是各阶段绝对时刻（Date.now()）——输出**相邻阶段差值**（与状态条同算法），
       // 不把绝对 epoch 当「ms 耗时」输出（审查 M1）。
       ...telemetryDeltas(tel2)

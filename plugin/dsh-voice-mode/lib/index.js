@@ -1,7 +1,7 @@
 // src/index.ts
 import z2 from "@deepseek-ai/schemastery";
-import { dirname as dirname2, join as join6 } from "node:path";
-import { homedir as homedir3 } from "node:os";
+import { dirname as dirname2, join as join7 } from "node:path";
+import { homedir as homedir4 } from "node:os";
 import { rm } from "node:fs/promises";
 
 // src/asr-host.ts
@@ -831,23 +831,7 @@ function redactBodySnippet(body, maxLength = 200) {
   return redactSecrets(raw.slice(0, preWindow)).slice(0, maxLength);
 }
 
-// node_modules/.pnpm/@voice-mode+core@file+vendor+voice-mode-core-0.1.0.tgz/node_modules/@voice-mode/core/dist/engine-kind.js
-var LOCAL_TTS_ENGINE_KINDS = ["system", "vits-wasm", "kokoro-daemon"];
-function isLocalTtsEngine(value) {
-  return LOCAL_TTS_ENGINE_KINDS.includes(value);
-}
-function usesBilingualSample(value) {
-  return value === "kokoro-daemon" || value === "openai-compat" || value === "mimo";
-}
-
 // node_modules/.pnpm/@voice-mode+core@file+vendor+voice-mode-core-0.1.0.tgz/node_modules/@voice-mode/core/dist/voice-catalog.js
-var VITS_SPEAKERS = [
-  { name: "suyingxue", sid: 0, zh: "\u7D20\u6620\u96EA", en: "Su Yingxue", gender: "F" },
-  { name: "gunian", sid: 1, zh: "\u987E\u5FF5", en: "Gu Nian", gender: "M" },
-  { name: "fushiyu", sid: 2, zh: "\u5085\u65AF\u9047", en: "Fu Siyu", gender: "F" },
-  { name: "bingjiao", sid: 3, zh: "\u51B0\u5A07", en: "Bing Jiao", gender: "M" },
-  { name: "bazong", sid: 4, zh: "\u9738\u603B", en: "Ba Zong", gender: "M" }
-];
 var KOKORO_F0 = [
   224,
   189,
@@ -1185,147 +1169,201 @@ var B64_TABLE = (() => {
 })();
 
 // src/asr-host.ts
-import { join as join2 } from "node:path";
-import { fileURLToPath } from "node:url";
-import { Worker } from "node:worker_threads";
+import { join as join3 } from "node:path";
+import sherpa_onnx from "sherpa-onnx";
 
-// src/sense-worker.ts
-import { parentPort, workerData } from "node:worker_threads";
-function createSenseWorkerClient(worker) {
-  let counter = 0;
+// src/qwen-asr.ts
+import { spawn } from "node:child_process";
+import { accessSync, constants } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, join } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+var QWEN_ASR_CHECKPOINTS = {
+  "qwen3-asr": {
+    repo: "mlx-community/Qwen3-ASR-0.6B-8bit",
+    revision: "89e96d92ba34aca20b3e29fb10cc284097d1219f"
+  },
+  "qwen3-asr-1.7b": {
+    repo: "mlx-community/Qwen3-ASR-1.7B-8bit",
+    revision: "a8379a2e2f9e313c9292cdf1af4055ab56d50d55"
+  }
+};
+function findUv() {
+  const paths = [
+    ...(process.env.PATH ?? "").split(delimiter).filter((dir) => dir.startsWith("/")),
+    join(homedir(), ".local", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin"
+  ];
+  return paths.map((dir) => join(dir, "uv")).find((file) => {
+    try {
+      accessSync(file, constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+function createQwenAsr(model) {
+  const { repo, revision } = QWEN_ASR_CHECKPOINTS[model];
+  const supported = process.platform === "darwin" && process.arch === "arm64";
+  let status = supported ? "idle" : "unsupported";
+  let disposed = false;
+  let child;
+  let startup;
+  let stopWorker;
+  let nextId = 0;
+  let nextStream = 0;
+  let retryAfter = 0;
   const pending = /* @__PURE__ */ new Map();
-  let dead = false;
-  const deathFns = /* @__PURE__ */ new Set();
-  const die = () => {
-    if (dead) return;
-    dead = true;
-    for (const fn of deathFns) {
+  const prepare = (retry = false) => {
+    if (disposed || !supported) return Promise.resolve(false);
+    if (startup) return startup;
+    if (status === "ready") return Promise.resolve(true);
+    if (!retry && status === "error" && Date.now() < retryAfter) return Promise.resolve(false);
+    const uv = findUv();
+    if (!uv) {
+      status = "missing-uv";
+      return Promise.resolve(false);
+    }
+    status = "loading";
+    const scriptPath = fileURLToPath(new URL("../scripts/qwen-asr.py", import.meta.url));
+    const worker = spawn(uv, ["run", "--no-project", "--script", scriptPath, repo, revision], {
+      env: { ...process.env, HF_HUB_DISABLE_TELEMETRY: "1", HF_HUB_DISABLE_IMPLICIT_TOKEN: "1", PYTHONUNBUFFERED: "1" }
+    });
+    child = worker;
+    let diagnostics = "";
+    worker.stderr.setEncoding("utf8").on("data", (line) => {
+      diagnostics = (diagnostics + line).slice(-2048);
+    });
+    const lines = createInterface({ input: worker.stdout });
+    let settleStartup;
+    startup = new Promise((resolve) => {
+      settleStartup = resolve;
+    });
+    const timeout = setTimeout(() => terminate(new Error("Qwen3-ASR model startup timed out")), 3e5);
+    const terminate = (error) => {
+      if (child !== worker) return;
+      child = void 0;
+      startup = void 0;
+      stopWorker = void 0;
+      status = "error";
+      retryAfter = Date.now() + 6e4;
+      clearTimeout(timeout);
+      lines.close();
+      worker.stdin.destroy();
+      worker.kill();
+      settleStartup(false);
+      for (const request2 of pending.values()) {
+        clearTimeout(request2.timer);
+        request2.reject(error);
+      }
+      pending.clear();
+      if (!disposed) console.warn(`[dsh-voice-mode] ${model}: ` + redactSecrets(error.message + "\n" + diagnostics.trim()));
+    };
+    stopWorker = terminate;
+    worker.on("error", terminate);
+    worker.on("close", () => terminate(new Error("Qwen3-ASR worker exited")));
+    worker.stdin.on("error", terminate);
+    lines.on("line", (line) => {
+      if (child !== worker) return;
+      let message;
       try {
-        fn();
+        message = JSON.parse(line);
       } catch {
+        terminate(new Error("Invalid Qwen3-ASR worker response"));
+        return;
       }
-    }
+      if (message.ready === true && status === "loading") {
+        clearTimeout(timeout);
+        startup = void 0;
+        status = "ready";
+        settleStartup(true);
+      } else if (typeof message.id === "number") {
+        const request2 = pending.get(message.id);
+        if (!request2) return;
+        pending.delete(message.id);
+        clearTimeout(request2.timer);
+        if (typeof message.text === "string") request2.resolve(message.text);
+        else request2.reject(new Error("Qwen3-ASR inference failed"));
+      }
+    });
+    return startup;
   };
-  worker.on?.("message", (msg) => {
-    const p2 = pending.get(msg?.id);
-    if (!p2) return;
-    pending.delete(msg.id);
-    if (!msg.ok) {
-      if (p2.op === "create") {
-        p2.reject(new Error(msg.error ?? "sense worker create failed"));
-      } else {
-        p2.resolve(null);
-      }
-      return;
-    }
-    p2.resolve(p2.op === "create" ? true : msg.text ?? "");
-  });
-  worker.on?.("error", (e) => {
-    die();
-    const err = new Error("sense worker error: " + String(e?.message ?? e));
-    for (const [, p2] of pending) p2.reject(err);
-    pending.clear();
-  });
-  worker.on?.("exit", () => {
-    die();
-    const err = new Error("sense worker exited");
-    for (const [, p2] of pending) p2.reject(err);
-    pending.clear();
-  });
-  const request = (op, samples) => {
-    if (dead) return Promise.reject(new Error("sense worker dead"));
-    const id = counter++;
+  const request = (op, chunks, stream, timeoutMs = 18e3) => {
+    const worker = child;
+    if (!worker || status !== "ready") return Promise.reject(new Error("Qwen3-ASR is not ready"));
+    const pcm = Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
+    const id = ++nextId;
     return new Promise((resolve, reject) => {
-      pending.set(id, { op, resolve, reject });
-      const msg = { id, op };
-      if (samples) msg.samples = samples;
-      try {
-        worker.postMessage(msg);
-      } catch (e) {
-        pending.delete(id);
-        reject(e instanceof Error ? e : new Error(String(e)));
-      }
+      const timer = setTimeout(() => {
+        stopWorker?.(new Error(`Qwen3-ASR ${op} timed out`));
+        retryAfter = 0;
+      }, timeoutMs);
+      pending.set(id, { resolve, reject, timer });
+      worker.stdin.write(JSON.stringify({ id, stream, op, pcm: pcm.toString("base64") }) + "\n");
     });
   };
   return {
-    request,
-    onDeath(fn) {
-      deathFns.add(fn);
-    },
-    terminate: async () => {
-      dead = true;
-      const err = new Error("sense worker terminated");
-      for (const [, p2] of pending) p2.reject(err);
-      pending.clear();
-      try {
-        await worker.terminate?.();
-      } catch {
+    state: () => status === "idle" || status === "missing-uv" ? findUv() ? "idle" : "missing-uv" : status,
+    prepare,
+    createStream: () => ({ id: ++nextStream, sentChunks: 0 }),
+    decode: async (stream, chunks, final) => {
+      const worker = child;
+      if (!worker || status !== "ready") throw new Error("Qwen3-ASR is not ready");
+      if (stream.worker !== worker) {
+        stream.worker = worker;
+        stream.sentChunks = 0;
       }
+      try {
+        const text = await request(final ? "finish" : "feed", chunks.slice(stream.sentChunks), stream.id);
+        stream.sentChunks = chunks.length;
+        if (final) stream.worker = void 0;
+        return text;
+      } catch (error) {
+        stream.sentChunks = 0;
+        throw error;
+      }
+    },
+    retranscribe: (chunks, timeoutMs) => request("retranscribe", chunks, void 0, timeoutMs),
+    freeStream: (stream) => {
+      if (child && stream.worker === child) {
+        child.stdin.write(JSON.stringify({ stream: stream.id, op: "drop" }) + "\n");
+        stream.worker = void 0;
+      }
+    },
+    dispose: () => {
+      disposed = true;
+      stopWorker?.(new Error("Qwen3-ASR worker disposed"));
     }
   };
 }
-function startSenseWorker(data) {
-  const port = parentPort;
-  if (!port) return;
-  let recognizer = null;
-  let sherpa = null;
-  port.on("message", async (msg) => {
-    try {
-      if (msg.op === "create" || msg.op === "decode") {
-        if (!sherpa) {
-          sherpa = await import(data.sherpaModule);
-        }
-        if (!recognizer) {
-          recognizer = sherpa.createOfflineRecognizer({
-            featConfig: { sampleRate: 16e3, featureDim: 80 },
-            modelConfig: {
-              senseVoice: {
-                model: data.modelDir + "/model.int8.onnx",
-                language: data.language,
-                useInverseTextNormalization: data.useITN
-              },
-              tokens: data.modelDir + "/tokens.txt",
-              provider: "cpu",
-              debug: 0
-            }
-          });
-        }
-        if (msg.op === "decode" && msg.samples) {
-          const stream = recognizer.createStream();
-          try {
-            stream.acceptWaveform(16e3, msg.samples);
-            recognizer.decode(stream);
-            const text = recognizer.getResult(stream).text.trim();
-            port.postMessage({ id: msg.id, ok: true, text });
-          } finally {
-            try {
-              stream.free();
-            } catch {
-            }
-          }
-          return;
-        }
-        port.postMessage({ id: msg.id, ok: true, text: "" });
-        return;
-      }
-      port.postMessage({ id: msg.id, ok: false, error: "unknown op: " + msg.op });
-    } catch (e) {
-      port.postMessage({ id: msg.id, ok: false, error: String(e) });
-    }
-  });
-}
-if (parentPort) {
-  startSenseWorker(workerData);
-}
 
-// src/asr-host.ts
-import sherpa_onnx from "sherpa-onnx";
+// src/voice-defaults.ts
+var DEFAULT_SILENCE_MS = 500;
+var AUTO_SEND_DELAY = { defaultMs: 20, minMs: 0, maxMs: 5e3 };
+var DEFAULT_TTS_ENGINE = "edge";
+var DEFAULT_EDGE_VOICE = "zh-CN-XiaoxiaoNeural";
+var DEFAULT_KOKORO_VOICE = "zf_xiaobei";
+var ASR_MODELS = ["qwen3-asr", "qwen3-asr-1.7b"];
+var DEFAULT_ASR_MODEL = "qwen3-asr-1.7b";
+var DEFAULT_RETRANSCRIBE = false;
+var isAsrModel = (value) => ASR_MODELS.some((model) => model === value);
+function migrateAsrSettings(settings) {
+  const { senseVoice, senseITN: _senseITN, ...current } = settings;
+  if (current.asrModel === "zipformer") current.asrModel = DEFAULT_ASR_MODEL;
+  if (current.retranscribe === void 0 && typeof senseVoice === "boolean") {
+    current.retranscribe = senseVoice;
+  }
+  return current;
+}
 
 // src/models.ts
 import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join as join2 } from "node:path";
 var HOST_PRIMARY = "https://huggingface.co";
 var HOST_FALLBACK = "https://hf-mirror.com";
 var ALLOWED_MODEL_HOSTNAMES = ["huggingface.co", "hf.co", "hf-mirror.com"];
@@ -1395,7 +1433,7 @@ async function fetchWithHeadersTimeout(url, init, ac = new AbortController()) {
 }
 async function ensureModelFile(opts) {
   const { repoDir, spec, primaryHost, broadcast } = opts;
-  const localPath = join(repoDir, spec.file);
+  const localPath = join2(repoDir, spec.file);
   const partPath = `${localPath}.part`;
   const existing = await stat(localPath).catch(() => null);
   if (existing?.isFile()) {
@@ -1407,7 +1445,7 @@ async function ensureModelFile(opts) {
     }
     await unlink(localPath).catch(() => void 0);
   }
-  await mkdir(join(repoDir, spec.file.includes("/") ? spec.file.slice(0, spec.file.lastIndexOf("/")) : ""), {
+  await mkdir(join2(repoDir, spec.file.includes("/") ? spec.file.slice(0, spec.file.lastIndexOf("/")) : ""), {
     recursive: true
   }).catch(() => void 0);
   const hosts = [...new Set([primaryHost, HOST_PRIMARY, HOST_FALLBACK].filter(Boolean))];
@@ -1548,15 +1586,15 @@ async function countTreeFiles(dir) {
   return ents.filter((e) => e.isFile() && !e.name.endsWith(".part") && e.name !== TREE_MANIFEST).length;
 }
 async function treeCompleteLocally(repoDir, subdir, sentinel, minFiles) {
-  const subRoot = join(repoDir, subdir);
-  const raw = await readFile(join(subRoot, TREE_MANIFEST), "utf8").catch(() => null);
+  const subRoot = join2(repoDir, subdir);
+  const raw = await readFile(join2(subRoot, TREE_MANIFEST), "utf8").catch(() => null);
   if (raw !== null) {
     try {
       const m = JSON.parse(raw);
       const files = m.files ?? [];
       if (files.length > 0) {
         for (const f of files) {
-          const st = await stat(join(repoDir, f.rel)).catch(() => null);
+          const st = await stat(join2(repoDir, f.rel)).catch(() => null);
           if (!st?.isFile() || st.size !== f.size) return false;
         }
         return true;
@@ -1565,13 +1603,13 @@ async function treeCompleteLocally(repoDir, subdir, sentinel, minFiles) {
     }
   }
   if (!sentinel || !minFiles) return false;
-  if (!(await stat(join(repoDir, sentinel)).catch(() => null))?.isFile()) return false;
+  if (!(await stat(join2(repoDir, sentinel)).catch(() => null))?.isFile()) return false;
   return await countTreeFiles(subRoot) >= minFiles;
 }
 async function ensureModelTree(opts) {
   const { repo, repoDir, subdir, primaryHost, allowCustomHost, broadcast } = opts;
   const hosts = [...new Set([primaryHost, HOST_PRIMARY, HOST_FALLBACK].filter(Boolean))];
-  const subRoot = join(repoDir, subdir);
+  const subRoot = join2(repoDir, subdir);
   if (await treeCompleteLocally(repoDir, subdir, opts.sentinel, opts.minFiles)) return true;
   await mkdir(subRoot, { recursive: true }).catch(() => void 0);
   let tree = [];
@@ -1613,14 +1651,14 @@ async function ensureModelTree(opts) {
     for (; ; ) {
       const rel = queue.shift();
       if (rel === void 0) return;
-      const localPath = join(repoDir, rel);
+      const localPath = join2(repoDir, rel);
       const partPath = localPath + ".part";
       const localSt = await stat(localPath).catch(() => null);
       if (localSt?.isFile() && localSt.size > 0) {
         done++;
         continue;
       }
-      await mkdir(join(repoDir, rel.slice(0, rel.lastIndexOf("/"))), { recursive: true }).catch(() => void 0);
+      await mkdir(join2(repoDir, rel.slice(0, rel.lastIndexOf("/"))), { recursive: true }).catch(() => void 0);
       let ok = false;
       for (const host of hosts) {
         try {
@@ -1719,36 +1757,22 @@ async function ensureModelTree(opts) {
   if (allOk) {
     const files = [];
     for (const rel of tree) {
-      const st = await stat(join(repoDir, rel)).catch(() => null);
+      const st = await stat(join2(repoDir, rel)).catch(() => null);
       if (st?.isFile()) files.push({ rel, size: st.size });
     }
     if (files.length === tree.length) {
-      await writeFile(join(subRoot, TREE_MANIFEST), JSON.stringify({ files })).catch(() => void 0);
+      await writeFile(join2(subRoot, TREE_MANIFEST), JSON.stringify({ files })).catch(() => void 0);
     }
   }
   return allOk;
 }
 
 // src/asr-host.ts
-var { createOnlineRecognizer, createVad } = sherpa_onnx;
-var MODEL_REPO = "csukuangfj/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30";
-var MODEL_FILES = [
-  { file: "encoder.int8.onnx", sha256: "5ac51e27981bb4dab01bb9be4958453ba50c3b61c063ddda0eab23fd3671aa4f" },
-  { file: "decoder.onnx", sha256: "06522ad63cec0fdf6809f4e1db9bb4f7d710c34582e3b35db62ac60eccafac7e" },
-  { file: "joiner.int8.onnx", sha256: "b34584dc6f561089e1d747fedebb3765f2caa72c927ef54d7ca55e5ae40a814b" },
-  { file: "tokens.txt", sha256: "6193c7ea1c96d0d9a1e9652789b40d13a8a913b434a5451e93158f5a09fd6652" }
-];
+var { createVad } = sherpa_onnx;
 var VAD_REPO = "csukuangfj/vad";
 var VAD_FILES = [
   { file: "silero_vad.onnx", sha256: "a35ebf52fd3ce5f1469b2a36158dba761bc47b973ea3382b3186ca15b1f5af28" }
 ];
-var SENSE_REPO = "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17";
-var SENSE_FILES = [
-  { file: "model.int8.onnx", sha256: "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51" },
-  { file: "tokens.txt", sha256: "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc" }
-];
-var DECODE_YIELD_EVERY = 8;
-var yieldToLoop = () => new Promise((resolve) => setImmediate(resolve));
 function pcmToSamples(buf) {
   if (buf.length % 4 !== 0) return null;
   const len = buf.length / 4;
@@ -1778,7 +1802,7 @@ var CONFIRM_LONG_SENTENCE_S = 8;
 var CONFIRM_MIN_MS = 200;
 var CONJUNCTION_TAIL = /(然后|还有|以及|并且|而且|此外|再说|接着|然后呢|比方说|比如说|比如|例如|等等|或者|或是|还有呢)$/;
 function endpointConfirmMs(text, spokenMs) {
-  const tail = text.trimEnd();
+  const tail = text.trimEnd().replace(/[\p{P}\s]+$/u, "");
   if (CONJUNCTION_TAIL.test(tail)) return CONFIRM_CONJUNCTION_MS;
   if (spokenMs > CONFIRM_LONG_SENTENCE_S * 1e3) return CONFIRM_LONG_SENTENCE_MS;
   return CONFIRM_MIN_MS;
@@ -1790,15 +1814,27 @@ function rmsOf(samples) {
   return Math.sqrt(sum / samples.length);
 }
 function createAsrRuntime(options) {
-  const { cacheDir, modelHost, broadcast, senseVoice, silenceMs, senseITN, allowCustomHost, bargeInMode } = options;
+  const { cacheDir, modelHost, broadcast, retranscribe, silenceMs, allowCustomHost, bargeInMode } = options;
+  const activeAsrModel = options.asrModel ?? (() => DEFAULT_ASR_MODEL);
+  const qwenWorkers = {};
+  const getQwen = (model) => qwenWorkers[model] ??= createQwenAsr(model);
+  const releaseUnusedQwen = (model) => {
+    for (const variant of ASR_MODELS) {
+      if (variant === model) continue;
+      qwenWorkers[variant]?.dispose();
+      delete qwenWorkers[variant];
+    }
+  };
+  const qwenStatus = (model) => ({
+    repo: QWEN_ASR_CHECKPOINTS[model].repo,
+    state: getQwen(model).state()
+  });
   let lastProgress = null;
   const localBroadcast = (event, payload) => {
     if (event === "asr-progress") lastProgress = payload;
     broadcast(event, payload);
   };
-  const repoDir = join2(cacheDir, MODEL_REPO);
-  const vadDir = join2(cacheDir, VAD_REPO);
-  const senseDir = join2(cacheDir, SENSE_REPO);
+  const vadDir = join3(cacheDir, VAD_REPO);
   const normalizedModelHost = () => validateModelHost(modelHost(), allowCustomHost) ?? HOST_PRIMARY;
   const freeSegment = (s) => {
     if (s.freed) return;
@@ -1807,10 +1843,7 @@ function createAsrRuntime(options) {
       s.vad?.free?.();
     } catch {
     }
-    try {
-      s.stream.free();
-    } catch {
-    }
+    s.qwen.worker.freeStream(s.qwen.stream);
   };
   const dlAbort = new AbortController();
   const segChains = /* @__PURE__ */ new Map();
@@ -1834,59 +1867,12 @@ function createAsrRuntime(options) {
   const finalized = /* @__PURE__ */ new Map();
   const finalizing = /* @__PURE__ */ new Map();
   const resetGen = /* @__PURE__ */ new Map();
-  let recognizer = null;
-  let recognizerDisposed = false;
-  let modelsReady = false;
-  let modelsLoading = null;
-  let asrFailAt = 0;
-  const ensureModels = async () => {
-    if (modelsReady) return true;
-    if (Date.now() < asrFailAt) return false;
-    if (!modelsLoading) {
-      modelsLoading = (async () => {
-        for (const f of MODEL_FILES) {
-          if (!await ensureModelFile({ repo: MODEL_REPO, repoDir, spec: f, primaryHost: normalizedModelHost(), allowCustomHost, broadcast: localBroadcast, signal: dlAbort.signal })) {
-            asrFailAt = Date.now() + 6e4;
-            broadcast("asr-error", { file: f.file });
-            return false;
-          }
-        }
-        modelsReady = true;
-        broadcast("asr-ready", {});
-        return true;
-      })().finally(() => {
-        modelsLoading = null;
-        lastProgress = null;
-      });
-    }
-    return modelsLoading;
-  };
-  const getRecognizer = async () => {
-    if (recognizerDisposed) return null;
-    if (!await ensureModels()) return null;
-    if (recognizerDisposed) return null;
-    if (recognizer) return recognizer;
-    const t = (f) => join2(repoDir, f);
-    recognizer = createOnlineRecognizer({
-      modelConfig: {
-        transducer: {
-          encoder: t("encoder.int8.onnx"),
-          decoder: t("decoder.onnx"),
-          joiner: t("joiner.int8.onnx")
-        },
-        tokens: t("tokens.txt"),
-        numThreads: 4,
-        provider: "cpu",
-        debug: 0
-      }
-    });
-    return recognizer;
-  };
+  let disposed = false;
   let vadModelReady = false;
   let vadLoading = null;
   let vadFailAt = 0;
   const ensureVadModel = async () => {
-    if (vadModelReady) return join2(vadDir, VAD_FILES[0].file);
+    if (vadModelReady) return join3(vadDir, VAD_FILES[0].file);
     if (Date.now() < vadFailAt) return null;
     if (!vadLoading) {
       vadLoading = (async () => {
@@ -1897,7 +1883,7 @@ function createAsrRuntime(options) {
           }
         }
         vadModelReady = true;
-        return join2(vadDir, VAD_FILES[0].file);
+        return join3(vadDir, VAD_FILES[0].file);
       })().finally(() => {
         vadLoading = null;
         lastProgress = null;
@@ -1921,10 +1907,10 @@ function createAsrRuntime(options) {
     bufferSizeInSeconds: 30
   });
   const ensureSessionVad = async (seg) => {
-    if (seg.freed || recognizerDisposed) return null;
+    if (seg.freed || disposed) return null;
     if (seg.vad) return seg.vad;
     const vadPath = await ensureVadModel();
-    if (!vadPath || seg.freed || recognizerDisposed) return null;
+    if (!vadPath || seg.freed || disposed) return null;
     if (seg.vad) return seg.vad;
     seg.vad = newVad(vadPath, 0.5, silenceMs() / 1e3);
     return seg.vad;
@@ -1932,140 +1918,34 @@ function createAsrRuntime(options) {
   const detectVads = /* @__PURE__ */ new Map();
   const detectVadLastUse = /* @__PURE__ */ new Map();
   const ensureDetectVad = async (sessionId) => {
-    if (recognizerDisposed) return null;
+    if (disposed) return null;
     const existing = detectVads.get(sessionId);
     if (existing) return existing;
     const vadPath = await ensureVadModel();
-    if (!vadPath || recognizerDisposed) return null;
+    if (!vadPath || disposed) return null;
     const existingAfter = detectVads.get(sessionId);
     if (existingAfter) return existingAfter;
     const detector = { vad: newVad(vadPath, 0.35) };
     detectVads.set(sessionId, detector);
     return detector;
   };
-  let senseModelReady = false;
-  let senseLoading = null;
-  let senseFailAt = 0;
-  let senseWorkerFailAt = 0;
-  const ensureSenseModel = async () => {
-    if (senseModelReady) return join2(senseDir, SENSE_FILES[0].file);
-    if (Date.now() < senseFailAt) return null;
-    if (!senseLoading) {
-      senseLoading = (async () => {
-        for (const f of SENSE_FILES) {
-          if (!await ensureModelFile({ repo: SENSE_REPO, repoDir: senseDir, spec: f, primaryHost: normalizedModelHost(), allowCustomHost, broadcast: localBroadcast, signal: dlAbort.signal })) {
-            senseFailAt = Date.now() + 6e4;
-            return null;
-          }
-        }
-        senseModelReady = true;
-        return join2(senseDir, SENSE_FILES[0].file);
-      })().finally(() => {
-        senseLoading = null;
-        lastProgress = null;
-      });
-    }
-    return senseLoading;
-  };
-  let senseWorker = null;
-  let senseWorkerSyncing = null;
-  let senseWorkerLangKey = "";
-  let senseDisposed = false;
-  const getSenseWorker = async () => {
-    if (!senseVoice()) return null;
-    if (senseDisposed) return null;
-    const langKey = `auto\0${senseITN() ? "1" : "0"}`;
-    if (senseWorker && langKey !== senseWorkerLangKey) {
-      void senseWorker.terminate();
-      senseWorker = null;
-      senseWorkerSyncing = null;
-    }
-    if (senseWorker) return senseWorker;
-    if (Date.now() < senseWorkerFailAt) return null;
-    if (senseWorkerSyncing && langKey === senseWorkerLangKey) return senseWorkerSyncing;
-    const myLangKey = langKey;
-    senseWorkerLangKey = myLangKey;
-    const syncP = (async () => {
-      if (senseDisposed) return null;
-      const sensePath = await ensureSenseModel();
-      if (!sensePath || senseDisposed || senseWorkerLangKey !== myLangKey) return null;
-      try {
-        const workerPath = fileURLToPath(new URL("./sense-worker.mjs", import.meta.url));
-        const w = new Worker(workerPath, {
-          workerData: {
-            sherpaModule: "sherpa-onnx",
-            modelDir: senseDir,
-            language: "auto",
-            useITN: myLangKey.endsWith("1") ? 1 : 0
-          }
-        });
-        const client = createSenseWorkerClient(w);
-        client.onDeath(() => {
-          if (senseWorker === client) {
-            senseWorker = null;
-            senseWorkerSyncing = null;
-            senseWorkerLangKey = "";
-          }
-        });
-        if (!await client.request("create")) {
-          await client.terminate();
-          throw new Error("sense worker create returned false");
-        }
-        if (senseDisposed || senseWorkerLangKey !== myLangKey) {
-          await client.terminate();
-          return null;
-        }
-        senseWorker = client;
-        return client;
-      } catch (e) {
-        senseWorkerFailAt = Date.now() + 6e4;
-        console.warn("[dsh-voice-mode] SenseVoice worker init failed: " + redactSecrets(e));
-        broadcast?.("asr-notice", { code: "sense_degraded" });
-        return null;
-      }
-    })().finally(() => {
-      if (senseWorkerSyncing === syncP && (!senseWorker || senseDisposed)) senseWorkerSyncing = null;
-    });
-    senseWorkerSyncing = syncP;
-    return syncP;
-  };
-  const senseTranscribe = async (allSamples) => {
-    try {
-      const worker = await getSenseWorker();
-      if (!worker) return null;
-      const total = allSamples.reduce((acc, c) => acc + c.length, 0);
-      if (total === 0) return null;
-      const buf = new Float32Array(total);
-      let off = 0;
-      for (const c of allSamples) {
-        buf.set(c, off);
-        off += c.length;
-      }
-      return await worker.request("decode", buf);
-    } catch (e) {
-      console.warn("[dsh-voice-mode] SenseVoice re-transcribe failed: " + redactSecrets(e));
-      return null;
-    }
-  };
   const feedRaw = async (sessionId, samples, final, offset = 0, epoch = 0, manualPressed = false) => {
-    if (bargeInMode() === "manual" && !manualPressed) {
+    if (disposed || bargeInMode() === "manual" && !manualPressed) {
       return { text: "" };
     }
-    const rec = await getRecognizer();
-    if (!rec) return { text: "", loading: true };
-    if (recognizerDisposed) return { text: "" };
-    if (!final && senseVoice()) {
-      void getSenseWorker().catch(() => {
-      });
-    }
+    const myGen = resetGen.get(sessionId) ?? 0;
+    const qwen = getQwen(activeAsrModel());
     return withSegLock(`${sessionId}\0${epoch}`, async () => {
-      if (recognizerDisposed) return { text: "" };
+      if (disposed || (resetGen.get(sessionId) ?? 0) !== myGen) return { text: "" };
       const finMap = finalized.get(sessionId);
-      const myGen = resetGen.get(sessionId) ?? 0;
       const cached2 = finMap?.get(epoch);
       if (cached2 !== void 0) return cached2;
       const existingInflight = finalizing.get(sessionId)?.get(epoch);
       if (final && existingInflight) return existingInflight;
+      void qwen.prepare();
+      const state = qwen.state();
+      if (state === "loading") return { text: "", loading: true };
+      if (state !== "ready") throw new Error(`Qwen3-ASR unavailable (${state})`);
       let sessSegs = segments.get(sessionId);
       if (!sessSegs) {
         sessSegs = /* @__PURE__ */ new Map();
@@ -2074,33 +1954,43 @@ function createAsrRuntime(options) {
       let seg = sessSegs.get(epoch);
       if (!seg) {
         if (samples.length === 0 && final) return { text: "" };
-        seg = { stream: rec.createStream(), fed: 0, vad: null, speechConfirmed: false, pendingEndpoint: null, lastText: "", allSamples: [], lastActivity: Date.now(), freed: false };
+        seg = {
+          qwen: { worker: qwen, stream: qwen.createStream() },
+          fed: 0,
+          vad: null,
+          speechConfirmed: false,
+          pendingEndpoint: null,
+          lastText: "",
+          allSamples: [],
+          lastActivity: Date.now(),
+          freed: false
+        };
         sessSegs.set(epoch, seg);
       }
       seg.lastActivity = Date.now();
       let endpoint = false;
       let text = "";
+      const qwenStream = seg.qwen;
       let isSpeech;
       if (offset + samples.length > seg.fed) {
         const skip = Math.max(seg.fed - offset, 0);
         const inc = samples.subarray(skip);
-        if (seg.freed || recognizerDisposed) return { text: "" };
-        seg.stream.acceptWaveform(rec.config.featConfig.sampleRate, inc);
+        if (seg.freed || disposed) return { text: "" };
         seg.fed = offset + samples.length;
-        if (seg.fed <= rec.config.featConfig.sampleRate * 60) seg.allSamples.push(inc);
-        {
-          let n = 0;
-          while (!seg.freed && !recognizerDisposed && rec.isReady(seg.stream)) {
-            rec.decode(seg.stream);
-            if (++n % DECODE_YIELD_EVERY === 0) await yieldToLoop();
+        if (seg.fed <= 16e3 * 60) seg.allSamples.push(inc);
+        let qwenFailure;
+        if (!final) {
+          try {
+            text = await qwenStream.worker.decode(qwenStream.stream, seg.allSamples, false);
+            seg.lastText = text;
+          } catch (error) {
+            qwenFailure = error;
           }
         }
-        if (seg.freed || recognizerDisposed) return { text: "" };
-        text = rec.getResult(seg.stream).text;
-        seg.lastText = text;
+        if (seg.freed || disposed) return { text: "" };
         if (!final || seg.vad || vadModelReady) {
           const vad = await ensureSessionVad(seg);
-          if (seg.freed || recognizerDisposed) return { text: "" };
+          if (seg.freed || disposed) return { text: "" };
           if (vad) {
             if (!final && seg.pendingEndpoint) {
               const now = Date.now();
@@ -2133,58 +2023,41 @@ function createAsrRuntime(options) {
             }
           }
         }
+        if (qwenFailure) throw qwenFailure;
       }
       if (!final) return { text, endpoint, isSpeech, speechConfirmed: seg.speechConfirmed };
-      if (seg.freed || recognizerDisposed) return { text: "" };
+      if (seg.freed || disposed) return { text: "" };
       const inflightMap = finalizing.get(sessionId);
       const inflightP = inflightMap?.get(epoch);
       if (inflightP) return inflightP;
       sessSegs.delete(epoch);
       if (sessSegs.size === 0) segments.delete(sessionId);
-      const evictWedgedSenseWorker = () => {
-        const wedged = senseWorker;
-        if (wedged) {
-          senseWorker = null;
-          senseWorkerSyncing = null;
-          void wedged.terminate().catch(() => void 0);
-        }
-      };
+      const useSecondPass = retranscribe();
       const finalizeP = (async () => {
+        const started = Date.now();
         const all = seg.allSamples;
-        let senseTimer = null;
-        const senseP = all.length > 0 ? Promise.race([
-          senseTranscribe(all),
-          new Promise((resolve) => {
-            senseTimer = setTimeout(() => {
-              evictWedgedSenseWorker();
-              resolve(null);
-            }, 2e4);
-          })
-        ]).finally(() => {
-          if (senseTimer) clearTimeout(senseTimer);
-        }) : Promise.resolve(null);
-        let settled = seg.lastText;
         try {
-          if (!seg.freed && !recognizerDisposed) {
-            const pad = new Float32Array(rec.config.featConfig.sampleRate / 2);
-            seg.stream.acceptWaveform(rec.config.featConfig.sampleRate, pad);
-            let n = 0;
-            while (!seg.freed && !recognizerDisposed && rec.isReady(seg.stream)) {
-              rec.decode(seg.stream);
-              if (++n % DECODE_YIELD_EVERY === 0) await yieldToLoop();
+          const streamingText = await qwenStream.worker.decode(qwenStream.stream, all, true);
+          const remainingMs = 2e4 - (Date.now() - started);
+          if (!useSecondPass || all.length === 0 || remainingMs <= 0 || disposed || (resetGen.get(sessionId) ?? 0) !== myGen) {
+            return streamingText;
+          }
+          try {
+            const text2 = await qwenStream.worker.retranscribe(all, remainingMs);
+            return text2.trim() ? text2 : streamingText;
+          } catch (error) {
+            console.warn("[dsh-voice-mode] Qwen3-ASR re-transcription failed: " + redactSecrets(error));
+            if (!disposed && (resetGen.get(sessionId) ?? 0) === myGen) {
+              broadcast("asr-notice", { sessionId, code: "retranscribe_failed" });
             }
-            if (!seg.freed && !recognizerDisposed) {
-              settled = rec.getResult(seg.stream).text;
-            }
+            return streamingText;
           }
         } finally {
           freeSegment(seg);
         }
-        const sense = await senseP;
-        return (sense && sense.trim() ? sense : settled) || "";
       })().then((finalText) => {
         const transcript = { text: finalText, speechConfirmed: seg.speechConfirmed };
-        if ((resetGen.get(sessionId) ?? 0) !== myGen) return transcript;
+        if (disposed || (resetGen.get(sessionId) ?? 0) !== myGen) return transcript;
         let fm = finalized.get(sessionId);
         if (!fm) {
           fm = /* @__PURE__ */ new Map();
@@ -2204,12 +2077,11 @@ function createAsrRuntime(options) {
         if (ff && ff.size === 0) finalizing.delete(sessionId);
         return transcript;
       }).catch((e) => {
-        if ((resetGen.get(sessionId) ?? 0) !== myGen) return { text: "" };
+        if (disposed || (resetGen.get(sessionId) ?? 0) !== myGen) return { text: "" };
         const ff = finalizing.get(sessionId);
         ff?.delete(epoch);
         if (ff && ff.size === 0) finalizing.delete(sessionId);
-        console.warn("[dsh-voice-mode] finalize failed: " + redactSecrets(e));
-        return { text: "" };
+        throw e;
       });
       if (!inflightMap) {
         finalizing.set(sessionId, /* @__PURE__ */ new Map());
@@ -2294,12 +2166,8 @@ function createAsrRuntime(options) {
     dispose: () => {
       clearInterval(sweepTimer);
       dlAbort.abort(new Error("asr runtime disposed"));
-      senseDisposed = true;
-      recognizerDisposed = true;
-      let w = senseWorker;
-      senseWorker = null;
-      senseWorkerSyncing = null;
-      if (w) void w.terminate();
+      disposed = true;
+      releaseUnusedQwen();
       for (const [, sessSegs] of segments) {
         for (const [, s] of sessSegs) {
           freeSegment(s);
@@ -2309,11 +2177,6 @@ function createAsrRuntime(options) {
       finalized.clear();
       finalizing.clear();
       resetGen.clear();
-      try {
-        recognizer?.free?.();
-      } catch {
-      }
-      recognizer = null;
       for (const [, dv] of detectVads) {
         try {
           dv.vad.free?.();
@@ -2323,111 +2186,57 @@ function createAsrRuntime(options) {
       detectVads.clear();
       detectVadLastUse.clear();
     },
-    warmup: () => {
-      void getRecognizer().catch(() => void 0);
+    warmupAsr: async (model) => {
+      if (disposed) return;
       void ensureVadModel().catch(() => void 0);
-      if (senseVoice()) void getSenseWorker().catch(() => void 0);
+      let timeout;
+      try {
+        await Promise.race([
+          getQwen(model).prepare(true),
+          new Promise((resolve) => {
+            timeout = setTimeout(resolve, 5e3);
+          })
+        ]);
+      } finally {
+        if (timeout) clearTimeout(timeout);
+      }
     },
-    // 批 E：SenseVoice 预热前置 enterMode——返回 Promise 让 /toggle on=true await，
-    // 内部 5s 上限防止慢模型下载 hang 住 enterMode（失败/超时静默降级走 finalize 时 race）。
-    warmupSense: async () => {
-      if (!senseVoice()) return;
-      let warmupTimer = null;
-      await Promise.race([
-        getSenseWorker().then(() => void 0).catch(() => void 0),
-        new Promise((resolve) => {
-          warmupTimer = setTimeout(resolve, 5e3);
-        })
-      ]).finally(() => {
-        if (warmupTimer) clearTimeout(warmupTimer);
-      });
-    },
-    // 批 A：仅清缓存键——不 dispose recognizer/senseWorker，避免破坏 I1（in-flight
-    // finalize 拿到的旧 recognizer 引用被 free 会丢句）。让现有 fingerprint-gated 路径
-    // （getSenseWorker:396-401）下次自然触发重建。
-    markStale: () => {
-      senseWorkerLangKey = "";
-      senseWorkerFailAt = 0;
-    },
+    releaseUnusedQwen,
     modelStatus: () => {
-      const asrFiles = MODEL_FILES.map((n) => ({
-        name: n.file,
-        exists: (() => {
-          try {
-            return statSync(join2(repoDir, n.file)).isFile();
-          } catch {
-            return false;
-          }
-        })(),
-        size: (() => {
-          try {
-            return statSync(join2(repoDir, n.file)).size;
-          } catch {
-            return 0;
-          }
-        })()
-      }));
       const vadSize = (() => {
         try {
-          return statSync(join2(vadDir, VAD_FILES[0].file)).size;
+          return statSync(join3(vadDir, VAD_FILES[0].file)).size;
         } catch {
           return 0;
         }
       })();
-      const senseSize = (() => {
-        try {
-          return statSync(join2(senseDir, SENSE_FILES[0].file)).size;
-        } catch {
-          return 0;
-        }
-      })();
-      const senseAllExist = SENSE_FILES.every((f) => {
-        try {
-          const st = statSync(join2(senseDir, f.file));
-          return st.isFile() && st.size > 0;
-        } catch {
-          return false;
-        }
-      });
+      const qwenModels = {
+        "qwen3-asr": qwenStatus("qwen3-asr"),
+        "qwen3-asr-1.7b": qwenStatus("qwen3-asr-1.7b")
+      };
       return {
-        // ready 语义 = 文件可用（exists），而非进程内是否已实例化——
-        // 重启后文件齐全却显示「未下载」会误导用户（体验修复）。
-        asr: {
-          repo: MODEL_REPO,
-          ready: asrFiles.every((f) => f.exists),
-          files: asrFiles,
-          failLatchMs: Math.max(0, asrFailAt - Date.now())
-        },
+        asr: { ...qwenModels[activeAsrModel()], ready: qwenModels[activeAsrModel()].state === "ready" },
+        qwen: qwenModels["qwen3-asr"],
+        qwenModels,
         vad: {
           repo: VAD_REPO,
           ready: vadSize > 0,
           size: vadSize,
           failLatchMs: Math.max(0, vadFailAt - Date.now())
         },
-        sense: {
-          repo: SENSE_REPO,
-          ready: senseAllExist,
-          size: senseSize,
-          failLatchMs: Math.max(0, Math.max(senseFailAt, senseWorkerFailAt) - Date.now()),
-          enabled: senseVoice()
-        },
         progress: lastProgress
       };
     },
-    retryModel: async (kind) => {
+    retryModel: async (kind, model) => {
+      if (disposed) return false;
       if (kind === "vad") {
         vadFailAt = 0;
         return !!await ensureVadModel();
       }
-      if (kind === "sense") {
-        if (!senseVoice()) return false;
-        senseFailAt = 0;
-        senseWorkerFailAt = 0;
-        return !!await ensureSenseModel();
-      }
-      if (modelsReady) return true;
-      asrFailAt = 0;
-      return await ensureModels();
+      const qwen = getQwen(model ?? (kind === "asr" ? activeAsrModel() : DEFAULT_ASR_MODEL));
+      void qwen.prepare(true);
+      const state = qwen.state();
+      return state === "loading" || state === "ready";
     }
   };
 }
@@ -2780,7 +2589,7 @@ var TtsQueue = class {
    * 「单句合成重试间的 sleep」），且 sleep 由 retrySleep 统一创建、落定即自摘。
    * 不持句柄的后果：close 落进 400/800ms sleep 窗口时，该 timer 仍会走完——
    * 残留一个 ref'd Timeout 拖住事件循环 ≤800ms（同型反模式家族第 5 处，
-   * 前三处：asr-host senseP、listEdgeVoices、warmupSense；第四处 backoffTimers）。
+   * 同类路径：ASR 预热、listEdgeVoices 和 backoffTimers）。
    */
   retryTimers = /* @__PURE__ */ new Set();
   clearBackoff(q) {
@@ -3136,8 +2945,8 @@ import { fork } from "node:child_process";
 // src/tts-runtime.ts
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join as join3 } from "node:path";
+import { homedir as homedir2 } from "node:os";
+import { join as join4 } from "node:path";
 var probeNode = (command, env) => {
   try {
     const r = spawnSync(
@@ -3152,7 +2961,7 @@ var probeNode = (command, env) => {
     return null;
   }
 };
-var NATIVE_RUNTIME_UNAVAILABLE = 'Local Kokoro cannot run inside the Electron-based desktop host (native add-on blocked: "External buffers are not allowed"). Install Node.js >= 18 on PATH (or set DSHVM_NODE to its path), or switch the read-aloud engine to Edge or VITS.';
+var NATIVE_RUNTIME_UNAVAILABLE = 'Local Kokoro cannot run inside the Electron-based desktop host (native add-on blocked: "External buffers are not allowed"). Install Node.js >= 18 on PATH (or set DSHVM_NODE to its path), or switch the read-aloud engine to Edge.';
 var NativeRuntimeUnavailableError = class extends Error {
   code = "kokoro_needs_node";
   constructor() {
@@ -3173,8 +2982,8 @@ function resolveNativeRuntime(opts = {}) {
     const childEnv = { ...env };
     delete childEnv.ELECTRON_RUN_AS_NODE;
     const probe = opts.probe ?? probeNode;
-    const dshHome = env.DSH_HOME || join3(homedir(), ".dsh");
-    const localNode = join3(dshHome, "runtimes", "node", "bin", process.platform === "win32" ? "node.exe" : "node");
+    const dshHome = env.DSH_HOME || join4(homedir2(), ".dsh");
+    const localNode = join4(dshHome, "runtimes", "node", "bin", process.platform === "win32" ? "node.exe" : "node");
     const candidates = [env.DSHVM_NODE, existsSync(localNode) ? localNode : void 0, "node"].filter((c) => typeof c === "string" && c.length > 0);
     let execPath = null;
     for (const c of candidates) {
@@ -3189,30 +2998,9 @@ function resolveNativeRuntime(opts = {}) {
 
 // src/tts-local.ts
 import { fileURLToPath as fileURLToPath2 } from "node:url";
-import { join as join4 } from "node:path";
+import { join as join5 } from "node:path";
 import { statSync as statSync2 } from "node:fs";
-var TTS_MODEL_REPO = "csukuangfj/sherpa-onnx-vits-zh-ll";
-var KOKORO_MODEL_DIR_INT8 = "csukuangfj/kokoro-int8-multi-lang-v1_1";
 var KOKORO_MODEL_DIR_FP32 = "csukuangfj/kokoro-multi-lang-v1_1";
-var kokoroModelDir = (m) => m === "fp32" ? KOKORO_MODEL_DIR_FP32 : KOKORO_MODEL_DIR_INT8;
-var TTS_MODEL_FILES = [
-  { file: "model.onnx", sha256: "6c349bdd73dc928234dd7bc86929748bba32cd5264d32d915bf7b7aa0595965b" },
-  { file: "lexicon.txt", sha256: "b3a82f16b286c424953dea3686039e7ab465fa8e15d87ef8abd0ec69175beb21" },
-  { file: "tokens.txt", sha256: "34b035b9aeb070df6188b022f29c00e0e142c7ade9f25611ced65db5e9cc8402" },
-  { file: "G_multisperaker_latest.json", sha256: "f31e4bf23827c3528fdf090fd7b6fb8e63333709b80670d40fa864f1fa9fadf3" },
-  { file: "date.fst", sha256: "eb8aa079ae3cb81d8f4404992f39d61a0cb990947512b5b8d1e54d1f6980e718" },
-  { file: "phone.fst", sha256: "1ac2b6fa56b1442320c4de7db08353bab8963a2b57f365eebcdd3a2d3562f8d7" },
-  { file: "number.fst", sha256: "743f402181fcfebf76cc2f0546b71fa26476e626fbe4e460fb7b4c3a7a8bd5bd" }
-];
-function voiceToSid(voice) {
-  const v = String(voice ?? "").trim().toLowerCase();
-  if (/^\d+$/.test(v)) {
-    const n = Number(v);
-    if (n >= 0 && n < VITS_SPEAKERS.length) return n;
-  }
-  const hit = VITS_SPEAKERS.find((s) => s.name.toLowerCase() === v);
-  return hit ? hit.sid : 0;
-}
 function kokoroVoiceToSid(voice) {
   const v = String(voice ?? "").trim().toLowerCase();
   if (/^\d+$/.test(v)) {
@@ -3247,19 +3035,6 @@ function pcmToWav(pcm, sampleRate) {
   header.writeUInt32LE(pcm.length, 40);
   return Buffer.concat([header, pcm]);
 }
-var VITS_SPEC = {
-  files: TTS_MODEL_FILES,
-  workerPaths: (dir) => ({
-    model: join4(dir, "model.onnx"),
-    lexicon: join4(dir, "lexicon.txt"),
-    tokens: join4(dir, "tokens.txt"),
-    date: join4(dir, "date.fst"),
-    phone: join4(dir, "phone.fst"),
-    number: join4(dir, "number.fst")
-  }),
-  defaultVoice: "suyingxue",
-  toSid: voiceToSid
-};
 var KOKORO_SHARED_FILES = [
   { file: "voices.bin", sha256: "e64a5a581d8c2a350d848f51c3121657cd83aa07ed6109172177345874a7244c" },
   { file: "tokens.txt", sha256: "931ab2df2400cd65d580a22402024c2347ced8ae9ea300e545144b1aacc48e14" },
@@ -3270,28 +3045,28 @@ var KOKORO_SHARED_FILES = [
   { file: "number-zh.fst", sha256: "743f402181fcfebf76cc2f0546b71fa26476e626fbe4e460fb7b4c3a7a8bd5bd" },
   { file: "phone-zh.fst", sha256: "1ac2b6fa56b1442320c4de7db08353bab8963a2b57f365eebcdd3a2d3562f8d7" }
 ];
-var kokoroWorkerPaths = (dir, modelFile) => ({
-  model: join4(dir, modelFile),
-  voices: join4(dir, "voices.bin"),
-  tokens: join4(dir, "tokens.txt"),
-  dataDir: join4(dir, "espeak-ng-data"),
-  lexicon: [join4(dir, "lexicon-us-en.txt"), join4(dir, "lexicon-zh.txt")].join(","),
-  date: join4(dir, "date-zh.fst"),
-  phone: join4(dir, "phone-zh.fst"),
-  number: join4(dir, "number-zh.fst"),
+var kokoroWorkerPaths = (dir) => ({
+  model: join5(dir, "model.onnx"),
+  voices: join5(dir, "voices.bin"),
+  tokens: join5(dir, "tokens.txt"),
+  dataDir: join5(dir, "espeak-ng-data"),
+  lexicon: [join5(dir, "lexicon-us-en.txt"), join5(dir, "lexicon-zh.txt")].join(","),
+  date: join5(dir, "date-zh.fst"),
+  phone: join5(dir, "phone-zh.fst"),
+  number: join5(dir, "number-zh.fst"),
   lang: ""
 });
-function kokoroSpec(model) {
-  const main = model === "fp32" ? { file: "model.onnx", revision: "914313412b607d95400bcd12446233fbd1248801", sha256: "acc4adc175b9d9986106cd20060329673ad5a2e12ef3c557d2d3745b694f8b38" } : { file: "model.int8.onnx", revision: "155831f1b4ba23b1f5c058be6a61df90cefb2a37", sha256: "bda15858163726a492d02a9a727bc263551b86ac77f90812c4b30ff41d380e26" };
+function kokoroSpec() {
+  const main = { file: "model.onnx", revision: "914313412b607d95400bcd12446233fbd1248801", sha256: "acc4adc175b9d9986106cd20060329673ad5a2e12ef3c557d2d3745b694f8b38" };
   return {
     files: [main, ...KOKORO_SHARED_FILES.map((f) => ({ ...f, revision: main.revision }))],
-    workerPaths: (dir) => kokoroWorkerPaths(dir, main.file),
-    defaultVoice: "zf_xiaobei",
+    workerPaths: kokoroWorkerPaths,
+    defaultVoice: DEFAULT_KOKORO_VOICE,
     toSid: kokoroVoiceToSid
   };
 }
 var CALL_TIMEOUT_MS = 12e4;
-function createSherpaLocalEngine(options) {
+function createSherpaKokoroEngine(options) {
   const { cacheDir, modelHost, allowCustomHost, broadcast } = options;
   let downloadProgress = null;
   const trackedBroadcast = (event, payload) => {
@@ -3303,10 +3078,9 @@ function createSherpaLocalEngine(options) {
     }
     broadcast(event, payload);
   };
-  const kokoroModel = options.model ?? "int8";
-  const spec = options.kind === "kokoro" ? kokoroSpec(kokoroModel) : VITS_SPEC;
-  const repoName = options.kind === "kokoro" ? kokoroModelDir(kokoroModel) : TTS_MODEL_REPO;
-  const repoDir = join4(cacheDir, repoName);
+  const spec = kokoroSpec();
+  const repoName = KOKORO_MODEL_DIR_FP32;
+  const repoDir = join5(cacheDir, repoName);
   const workerPath = fileURLToPath2(new URL("./tts-vits-worker.cjs", import.meta.url));
   let child = null;
   let childInit = false;
@@ -3389,25 +3163,23 @@ function createSherpaLocalEngine(options) {
               if (closed) return;
               if (!ok) throw new Error("local TTS model download/verify failed: " + f.file);
             }
-            if (options.kind === "kokoro") {
-              const treeOk = await ensureModelTree({
-                repo: repoName,
-                repoDir,
-                subdir: "espeak-ng-data",
-                primaryHost: modelHost(),
-                allowCustomHost,
-                broadcast: trackedBroadcast,
-                signal: dlAbort.signal,
-                // I-3：本地完整则 0 网络；无清单的旧缓存以哨兵 + 文件数兜底。
-                // 取上游整树文件数（HF API 实测 int8/fp32 均 355）：低于它一律联网补全，半成品树不会被误判完整。
-                sentinel: "espeak-ng-data/phontab",
-                minFiles: 355
-              });
-              if (closed) return;
-              if (!treeOk) throw new Error("local TTS model download failed: espeak-ng-data");
-            }
+            const treeOk = await ensureModelTree({
+              repo: repoName,
+              repoDir,
+              subdir: "espeak-ng-data",
+              primaryHost: modelHost(),
+              allowCustomHost,
+              broadcast: trackedBroadcast,
+              signal: dlAbort.signal,
+              // I-3：本地完整则 0 网络；无清单的旧缓存以哨兵 + 文件数兜底。
+              // 取上游整树文件数（HF API 实测 int8/fp32 均 355）：低于它一律联网补全，半成品树不会被误判完整。
+              sentinel: "espeak-ng-data/phontab",
+              minFiles: 355
+            });
+            if (closed) return;
+            if (!treeOk) throw new Error("local TTS model download failed: espeak-ng-data");
             if (!child) {
-              const runtime = options.kind === "kokoro" ? resolveNativeRuntime() : { env: process.env };
+              const runtime = resolveNativeRuntime();
               if (!runtime) throw new NativeRuntimeUnavailableError();
               child = fork(workerPath, [], {
                 stdio: ["ignore", "ignore", "pipe", "ipc"],
@@ -3423,7 +3195,7 @@ function createSherpaLocalEngine(options) {
                   const s = line.trim();
                   if (!s) continue;
                   if (/Skip unknown phonemes/.test(s)) continue;
-                  console.error(`[tts-worker:${options.kind}] ${s}`);
+                  console.error(`[tts-worker:kokoro] ${s}`);
                 }
               });
               child.on("message", (m) => {
@@ -3449,13 +3221,13 @@ function createSherpaLocalEngine(options) {
               });
             }
             if (!childInit) {
-              const init = await call({ type: "init", kind: options.kind, paths: spec.workerPaths(repoDir) });
+              const init = await call({ type: "init", paths: spec.workerPaths(repoDir) });
               if (closed) return;
               if (!init.ok) throw new Error(init.error ?? "tts child init failed");
               childInit = true;
             }
           }
-          broadcast("tts-ready", { engine: options.kind, worker: true });
+          broadcast("tts-ready", { engine: "kokoro", worker: true });
         } catch (e) {
           engineError = e instanceof Error ? e.message : String(e);
           engineErrorCode = e instanceof NativeRuntimeUnavailableError ? e.code : void 0;
@@ -3491,7 +3263,7 @@ function createSherpaLocalEngine(options) {
     },
     status() {
       const files = spec.files.map((f) => {
-        const p2 = join4(repoDir, f.file);
+        const p2 = join5(repoDir, f.file);
         let exists = false;
         let size = 0;
         try {
@@ -3503,7 +3275,7 @@ function createSherpaLocalEngine(options) {
         return { name: f.file, exists, size };
       });
       return {
-        engine: options.kind,
+        engine: "kokoro",
         ready: childInit === true,
         loading: engineLoading,
         error: engineError,
@@ -3596,12 +3368,6 @@ function createSherpaLocalEngine(options) {
     }
   };
 }
-function createSherpaVitsEngine(options) {
-  return createSherpaLocalEngine({ ...options, kind: "vits" });
-}
-function createSherpaKokoroEngine(options) {
-  return createSherpaLocalEngine({ ...options, kind: "kokoro" });
-}
 
 // src/security.ts
 var LOOPBACK_ADDRESSES = /* @__PURE__ */ new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
@@ -3668,7 +3434,7 @@ var en = {
   stateVoiceMode: "Voice Mode",
   ttsNoticeFail: "Read-aloud connection failed: retrying\u2026",
   ttsSkipNotice: "One sentence failed to read and was skipped (resend the message to retry)",
-  ttsUnavailableNotice: "Read-aloud keeps failing: cloud TTS is unavailable. Try again later, or switch the read-aloud engine to local VITS / Kokoro in settings",
+  ttsUnavailableNotice: "Read-aloud keeps failing: cloud TTS is unavailable. Try again later, or switch the read-aloud engine to a local model in settings",
   ttsProbeFail: "Read-aloud self-check failed: the cloud endpoint may have changed, or the network is down. Switch to local/another engine in settings, then run Self-test",
   enterFail: "Failed to enter voice mode",
   disabled: "Voice mode disabled (plugin enabled=false)",
@@ -3720,7 +3486,7 @@ var en = {
   holdTrimmedNotice: "Hold-to-talk exceeded about 48 s: only the last part was recognised (earlier audio was dropped)",
   utteranceTooLong: "That utterance was too long (over the per-utterance limit, about a minute): skipped \u2014 please speak it again in shorter parts",
   interruptedNotice: "Playback interrupted \u2014 go ahead",
-  senseDegradedNotice: "Final-pass model failed to load; temporarily using the backup recogniser (accuracy may drop slightly)",
+  retranscribeFallbackNotice: "Second-pass recognition failed. Using the streaming transcript.",
   partialFail: "Live captions temporarily unavailable (recognition channel error, retrying)",
   detectFail: "Break-in detection temporarily unavailable (detect channel error, retrying)",
   sseReconnect: "State sync disconnected, reconnecting\u2026",
@@ -3786,8 +3552,6 @@ var en = {
   descOpenaiApiKey: "The key stays on the host (0600 settings file); it is never sent back to the browser and never logged. Empty = use the profile openaiTts.apiKeys[preset]/apiKey; a value here overrides it",
   openaiApiKeysLabel: "Per-preset keys (follow the preset)",
   descOpenaiApiKeys: "One key per online preset: whichever preset is selected uses its own key. Empty entries fall back to the global key above, then the profile. Host-side only",
-  mimoApiKeyLabel: "MiMo API key",
-  descMimoApiKey: "Xiaomi MiMo key (sent as the api-key header, not Bearer). Host-side only; empty = use the profile mimoTts.apiKey",
   secretSaved: "Saved",
   secretSaveFailed: "Save failed: the host did not accept it (check for policy restrictions)",
   secretKeep: "Saved (leave empty to keep)",
@@ -3832,17 +3596,13 @@ var en = {
   voicePrev: "Previous voice",
   voiceNext: "Next voice",
   descVoice: "Edge cloud voices (auto-loads all Microsoft voices; common Chinese voices pinned on top; \u25C0\u25B6 or dropdown; custom ShortName allowed)",
-  descVoiceLocal: "Local voice (vits, all 5 speakers listed; dropdown or \u25C0\u25B6; no custom needed)",
-  descTtsEngine: "Local VITS (Chinese only) / Local Kokoro (Chinese + English) / Edge cloud (most natural, text sent to Microsoft) / OpenAI-compatible server (self-hosted or hosted, text sent to the configured URL) / Xiaomi MiMo (TTS series free for a limited time, text sent to Xiaomi)",
-  engineVits: "Local VITS",
-  engineKokoro: "Local Kokoro",
+  descTtsEngine: "Local models synthesize on this computer. Edge Cloud sends the read-aloud text to Microsoft. OpenAI Compatible sends it to the configured endpoint.",
+  engineKokoro: "Kokoro FP32",
+  engineLocal: "Local models",
   engineEdge: "Edge cloud",
   engineOpenai: "OpenAI-compatible",
-  engineMimo: "Xiaomi MiMo",
   descVoiceOpenai: "Pick the online preset above first, then pick a voice from that service list below; for a custom endpoint, empty means the server default voice. A typed value overrides the list",
-  descVoiceMimo: "MiMo preset voice id (empty = mimoTts.voice from the config, default mimo_default). Presets: mimo_default, Mia, Chloe, Milo, Dean, plus four Chinese-named voices (Bingtang/Moli/Suda/Baihua) \u2014 enter them by their native Chinese names as listed on the MiMo docs",
   engineRemoteDown: "server unavailable",
-  errMimoKeyMissing: "MiMo API key is not configured: enter it in this settings card or set mimoTts.apiKey in the profile",
   engineUnavailableShort: "Unavailable",
   errOpenaiConfigMissing: "Endpoint is not configured yet: pick a provider under Online preset (usually only the key is needed), or choose Custom and fill the endpoint and model",
   engineMissingKey: "API key missing",
@@ -3857,7 +3617,7 @@ var en = {
   segTuning: "Tuning & troubleshooting",
   segReplacements: "Corrections",
   errApiKeyMissingHint: "Read-aloud requires an API key: fill the key above and click Test read-aloud, or switch to a local engine",
-  ttsKeyMissingNotice: "Online read-aloud has no API key: recognition and captions work, but speech will fail. Fill the key under Settings \u2192 Voice mode, or switch to a local engine (Edge / local VITS / Kokoro)",
+  ttsKeyMissingNotice: "Online read-aloud has no API key: recognition and captions work, but speech will fail. Fill the key under Settings \u2192 Voice mode, or select Edge Cloud or Local Models",
   ttsProbeAuthFail: "The service rejected read-aloud (usually a missing or invalid API key): fill or update the key under Settings \u2192 Voice mode, or switch to a local engine",
   previewAuth: "The server rejected authentication: API key missing or invalid",
   errRemoteTts: "The TTS server is unreachable, failing or too slow; the local fallback reads aloud meanwhile if one is configured",
@@ -3901,16 +3661,25 @@ var en = {
   unitDb: "dB",
   descSilence: "Silence pause before a sentence is committed (default 500 ms; at least 250 ms of speech required, guards against noise triggers)",
   descIdle: "Auto-exit voice mode after idle minutes (default 5; a 30-second countdown warning appears before exit)",
-  descModelHost: "ASR model download source (official source / mirror, or any custom URL)",
+  descModelHost: "Download source for VAD and local TTS (official source / mirror, or any custom URL)",
   descAutoSend: "Auto-send once quiet (consecutive segments join into one message; off = draft only; holding Ctrl while speaking sends immediately; in hold mode, releasing sends)",
   descAutoSendDelay: "Extra time in milliseconds after the transcript is finalized before auto-send. Set to 0 to skip this wait. Applies the next time voice mode is entered.",
   // 批 7N 重做 5/5：clarify that toggling takes effect on next session entry (not the current one).
   descAutoResume: "Auto-resume voice mode when switching back to the last voice session (default off; takes effect on next session entry \u2014 auto-enters voice mode and restores the last session; when disabled, you must press Ctrl+Shift+V to re-enter)",
   descSpokenFormat: "Inject spoken-format prompt into voice replies (colloquial, short sentences, no Markdown; default on, live)",
-  descSenseVoice: "Recognition mode: on = accurate mode (SenseVoice finalization with punctuation + ITN; long utterances may take seconds on CPU); off = fast mode (streaming result finalized directly, skips the 228 MB re-transcription model, slightly less accurate)",
+  descAsrModel: "All models show text as you speak and use the current auto-send settings when you pause. Qwen3-ASR requires an Apple Silicon Mac with uv. Re-enter voice mode to apply. DeepSeek can stay open.",
+  descRetranscribe: "Off by default. The selected Qwen3-ASR model re-transcribes the complete utterance at the end. This can add latency.",
+  asrModelLabel: "Speech recognition model",
+  asrQwen: "Qwen3-ASR 0.6B 8-bit (streaming)",
+  asrQwenLarge: "Qwen3-ASR 1.7B 8-bit (streaming)",
+  qwenUnsupported: "Qwen3-ASR (MLX) requires an Apple Silicon Mac host.",
+  qwenNeedsUv: "Install uv on the Mac running DeepSeek, then return here.",
+  qwenIdle: "Python and model files are needed for the first run.",
+  qwenLoading: "Preparing Qwen3-ASR. The first download may take a few minutes.",
+  qwenFailed: "Qwen3-ASR could not start. Check your connection and retry.",
+  qwenPrepare: "Prepare model",
   recognizingSec: "Recognizing\u2026 {sec}s",
   descToolBeep: "Tool-call beep (default off): beep when the agent is thinking/calling tools; keep off if it annoys you",
-  descSenseITN: "SenseVoice number/date/format normalization (default on; turn off to keep raw spoken form)",
   descCaptionFontSize: "Caption font size (Small 12 / Standard 14 / Large 18 / X-Large 24 px; default Small matches current behavior)",
   descCaptionMaxWidth: "Caption width (50vw / 70vw / 90vw; default 70vw; capped at 30vh height so multi-line 24px never overlaps the input box)",
   captionSizeS: "S",
@@ -3968,7 +3737,7 @@ var en = {
   descWakeWord: 'Wake word (default off; e.g. "Hey D"): recognition starts only after you say it, to avoid accidental triggers. You may say it together with your command ("Hey D, check the weather" \u2014 the wake word is stripped and never sent); it must be repeated after each utterance split or barge-in; inactive in hold-to-talk mode (in manual barge-in or when detect falls back to manual, the wake word still works when idle while playback requires holding mic/Ctrl to interrupt). Fault-tolerant matching (homophones / leading fillers); 3-4 characters recommended; not a dedicated KWS engine \u2014 noisy environments may delay or falsely trigger',
   wakePlaceholder: "e.g. Hey D",
   settingsCardDesc: "Local recognition plus sentence-by-sentence read-aloud; speak to interrupt. Four sections: voice input, read aloud, display & interaction, advanced. Changes apply instantly.",
-  settingsEffectiveNote: "When settings apply, in four tiers: \u2460 immediately \u2014 engine / voice / rate / Kokoro model precision (immediate when cached, else next download) / spoken format (applies to later replies) / read replies / status bar / caption overlay / model mirror (next download attempt); \u2461 next recognition \u2014 finalization re-transcription (SenseVoice) / ITN; \u2462 next utterance \u2014 silence threshold (endpoint); \u2463 next time you enter voice mode \u2014 interrupt sensitivity / barge-in mode / echo gate / shortcut / auto-send / auto-send delay / auto-resume / interaction mode / wake word / tool beep / caption font / caption width / backchannel yielding / yield window / barge-in salvage / LLM correction / idle timeout. Items that take effect next time you enter voice mode are listed at the top of this card with their current effective values.",
+  settingsEffectiveNote: "When settings apply, in four tiers: \u2460 immediately \u2014 engine / voice / rate / spoken format (applies to later replies) / read replies / status bar / caption overlay / model mirror (next download attempt); \u2461 next recognition \u2014 second-pass recognition; \u2462 next utterance \u2014 silence threshold (endpoint); \u2463 next time you enter voice mode \u2014 speech recognition model / interrupt sensitivity / barge-in mode / echo gate / shortcut / auto-send / auto-send delay / auto-resume / interaction mode / wake word / tool beep / caption font / caption width / backchannel yielding / yield window / barge-in salvage / LLM correction / idle timeout. Items that take effect next time you enter voice mode are listed at the top of this card with their current effective values.",
   effectivePending: "{count} change(s) will apply next time you enter voice mode: {items}",
   valueOn: "On",
   valueOff: "Off",
@@ -3985,10 +3754,7 @@ var en = {
   telFirstChunk: "1st chunk",
   telFirstPlayed: "1st audio",
   modelsTitle: "Voice models",
-  modelsDisabled: "off (enable in settings)",
-  modelStreamingAsr: "Streaming ASR",
   modelVad: "Endpoint VAD",
-  modelSense: "Finalize",
   modelsReady: "Ready",
   modelsDownloading: "{file} {percent}%",
   modelsFail: "Download failed (auto-retry in {sec}s)",
@@ -4001,18 +3767,15 @@ var en = {
   engineLoading: "loading\u2026",
   engineReady: "ready",
   engineError: "failed",
-  errKokoroNeedsNode: "Local Kokoro cannot run directly inside the official desktop app (Electron): install Node.js >= 18 on PATH (or set DSHVM_NODE to its path), or switch the read-aloud engine to Edge / local VITS.",
+  errKokoroNeedsNode: "Local Kokoro cannot run directly inside the official desktop app (Electron): install Node.js >= 18 on PATH (or set DSHVM_NODE to its path), or switch the read-aloud engine to Edge.",
   ttsModelsMissing: "local models missing",
   ttsDownload: "Download",
   ttsDelete: "Delete",
   ttsDownloading: "Downloading\u2026",
   ttsDeleting: "Deleting\u2026",
   ttsDownloadHint: "Download this engine's local model; becomes ready immediately after",
-  dataFlowHint: "Data flow: ASR recognition (zipformer2+SenseVoice) is always local; TTS playback depends on engine (edge=Microsoft cloud, openai/mimo=third-party cloud, vits/kokoro=local)",
+  dataFlowHint: "Data flow: ASR recognition is always local; TTS playback depends on engine (edge=Microsoft cloud, openai=configured endpoint, kokoro=local)",
   ttsDeleteHint: "Delete local models (frees space; auto re-downloads on next use)",
-  kokoroModelInt8: "int8 (smaller)",
-  kokoroModelFp32: "fp32 (default)",
-  descKokoroModel: "Kokoro model precision: int8 is smaller/faster (CPU server or low bandwidth); fp32 is the default and sounds better but ~311MB and slower (GPU or large memory). Both share the same 103 voices; switches live.",
   secRead: "Reading & voice",
   secInterrupt: "Interrupt & silence",
   secInteraction: "Interaction",
@@ -4020,7 +3783,6 @@ var en = {
   secModel: "Model & mirror",
   telTotal: "total",
   // 字段标题（Row 标题）：settings-form 经 tr(`${name}Label`) 取值，zh/en 均为正式文案。
-  senseITNLabel: "Inverse text normalization",
   captionFontSizeLabel: "Caption size",
   captionMaxWidthLabel: "Caption width",
   backchannelYieldLabel: "Short-reply yielding",
@@ -4040,7 +3802,6 @@ var en = {
   autoResumeHint: '"Auto-resume" = when enabled, switching back to your last voice session auto-enters voice mode and restores the session; when disabled, press Ctrl+Shift+V to re-enter',
   // —— i18n completion (field labels / voice descriptors / error-code copy / preview categories) ——
   ttsEngineLabel: "Read-aloud engine",
-  kokoroModelLabel: "Kokoro model precision",
   voiceLabel: "Voice",
   rateLabel: "Speed",
   interruptLevelLabel: "Interrupt sensitivity",
@@ -4053,7 +3814,7 @@ var en = {
   autoSendLabel: "Auto-send",
   autoSendDelayMsLabel: "Auto-send delay (ms)",
   autoResumeLabel: "Auto-resume",
-  senseVoiceLabel: "Re-transcribe on finalize",
+  retranscribeLabel: "Re-transcribe after speaking",
   spokenFormatLabel: "Spoken-style prompt",
   silenceMsLabel: "Silence pause",
   idleTimeoutMinutesLabel: "Idle timeout",
@@ -4499,10 +4260,8 @@ function stableApiKeys(m) {
   const keys = Object.keys(rec).filter((k) => typeof rec[k] === "string").sort();
   return JSON.stringify(keys.map((k) => [k, rec[k]]));
 }
-function engineRebuildReason(prev, next, engineKind, activeKokoroModel) {
+function engineRebuildReason(prev, next, engineKind) {
   if (next.ttsEngine !== engineKind) return "engine-switch";
-  if (engineKind === "mimo" && next.mimoApiKey !== prev.mimoApiKey) return "mimo-key";
-  if (engineKind === "kokoro" && next.kokoroModel !== activeKokoroModel) return "kokoro-model";
   if (engineKind === "openai" && (next.openaiPreset !== prev.openaiPreset || next.openaiBaseUrl !== prev.openaiBaseUrl || next.openaiModel !== prev.openaiModel || next.openaiApiKey !== prev.openaiApiKey || stableApiKeys(next.openaiApiKeys) !== stableApiKeys(prev.openaiApiKeys))) {
     return "openai-config";
   }
@@ -4601,24 +4360,31 @@ function buildSettingsGetView(vset, config) {
 }
 
 // src/engine-kind.ts
-var TTS_ENGINE_KINDS2 = ["vits", "kokoro", "edge", "openai", "mimo"];
-var DSH_TO_CORE_TTS = {
-  vits: "vits-wasm",
-  kokoro: "kokoro-daemon",
-  openai: "openai-compat",
-  mimo: "mimo"
-};
-function toCoreTtsKind(value) {
-  return typeof value === "string" && Object.hasOwn(DSH_TO_CORE_TTS, value) ? DSH_TO_CORE_TTS[value] : void 0;
+var LOCAL_ENGINE_KINDS = ["kokoro"];
+var CLOUD_ENGINE_KINDS = ["edge", "openai"];
+var TTS_ENGINE_KINDS = [...LOCAL_ENGINE_KINDS, ...CLOUD_ENGINE_KINDS];
+var LEGACY_TTS_ENGINE_KINDS = ["vits", "mimo", "moss"];
+function isLegacyTtsEngine(value) {
+  return LEGACY_TTS_ENGINE_KINDS.some((kind) => kind === value);
 }
-function asTtsEngineKind2(value) {
-  return TTS_ENGINE_KINDS2.includes(value) ? value : "vits";
+function asTtsEngineKind(value) {
+  return TTS_ENGINE_KINDS.find((kind) => kind === value) ?? "kokoro";
 }
 function isLocalEngine(value) {
-  return isLocalTtsEngine(toCoreTtsKind(value));
+  return LOCAL_ENGINE_KINDS.some((kind) => kind === value);
 }
-function usesBilingualSample2(value) {
-  return usesBilingualSample(toCoreTtsKind(value));
+function usesBilingualSample(value) {
+  return isLocalEngine(value) || value === "openai";
+}
+function migrateTtsSettings(settings) {
+  const { kokoroModel: _kokoroModel, ...current } = settings;
+  if (current.ttsEngine === "moss") {
+    return { ...current, ttsEngine: DEFAULT_TTS_ENGINE, voice: DEFAULT_EDGE_VOICE };
+  }
+  if (isLegacyTtsEngine(current.ttsEngine)) {
+    return { ...current, ttsEngine: "kokoro", voice: DEFAULT_KOKORO_VOICE };
+  }
+  return current;
 }
 
 // src/prompts.ts
@@ -4649,300 +4415,20 @@ var SAMPLE_BY_LANG = {
   it: "Ciao, benvenuto nella modalit\xE0 vocale.",
   ru: "\u0417\u0434\u0440\u0430\u0432\u0441\u0442\u0432\u0443\u0439\u0442\u0435, \u0434\u043E\u0431\u0440\u043E \u043F\u043E\u0436\u0430\u043B\u043E\u0432\u0430\u0442\u044C \u0432 \u0433\u043E\u043B\u043E\u0441\u043E\u0432\u043E\u0439 \u0440\u0435\u0436\u0438\u043C."
 };
-function mimoSpeedInstruction(rate) {
-  return rate > 1 ? `\u8BED\u901F\u52A0\u5FEB\u5230\u7EA6 ${rate} \u500D` : `\u8BED\u901F\u653E\u6162\u5230\u7EA6 ${rate} \u500D`;
-}
 function previewSample(engine, voice) {
-  if (usesBilingualSample2(engine)) return `${SAMPLE_ZH}${SAMPLE_EN}`;
-  if (engine === "vits") return SAMPLE_ZH;
+  if (usesBilingualSample(engine)) return `${SAMPLE_ZH}${SAMPLE_EN}`;
   const m = /^([a-z]{2,3})-/i.exec(voice);
   return m && SAMPLE_BY_LANG[m[1].toLowerCase()] || SAMPLE_EN;
 }
 
-// src/tts-mimo.ts
-var MIME2 = {
-  wav: "audio/wav",
-  mp3: "audio/mpeg"
-};
-var MAX_JSON_BYTES = 24 * 1024 * 1024;
-var MAX_ERROR_BYTES3 = 8 * 1024;
-async function readMimoBytes(res, maxBytes, truncate) {
-  const lenHeader = Number(res.headers.get("content-length") ?? 0);
-  if (!truncate && Number.isFinite(lenHeader) && lenHeader > maxBytes) {
-    await res.body?.cancel().catch(() => void 0);
-    throw new MimoTtsError("mimo_too_large", `response exceeds ${maxBytes} bytes`);
-  }
-  if (res.body && typeof res.body.getReader === "function") {
-    const reader = res.body.getReader();
-    const chunks = [];
-    let total = 0;
-    try {
-      for (; ; ) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value || value.byteLength === 0) continue;
-        if (total + value.byteLength > maxBytes) {
-          if (truncate) {
-            const take = maxBytes - total;
-            if (take > 0) chunks.push(value.subarray(0, take));
-            await reader.cancel().catch(() => void 0);
-            break;
-          }
-          await reader.cancel().catch(() => void 0);
-          throw new MimoTtsError("mimo_too_large", `response exceeds ${maxBytes} bytes`);
-        }
-        chunks.push(value);
-        total += value.byteLength;
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    return Buffer.concat(chunks);
-  }
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (buf.length > maxBytes) {
-    if (truncate) return buf.subarray(0, maxBytes);
-    throw new MimoTtsError("mimo_too_large", `response exceeds ${maxBytes} bytes`);
-  }
-  return buf;
-}
-var MimoTtsError = class extends Error {
-  code;
-  constructor(code, message) {
-    super(message);
-    this.name = "MimoTtsError";
-    this.code = code;
-  }
-};
-var MIMO_DEFAULT_BASE_URL2 = "https://api.xiaomimimo.com/v1";
-var MIMO_DEFAULT_MODEL2 = "mimo-v2.5-tts";
-var MIMO_DEFAULT_VOICE2 = "mimo_default";
-function mimoChatUrl(baseUrl) {
-  const url = new URL(baseUrl.trim());
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new MimoTtsError("mimo_bad_url", "baseUrl must be http(s)");
-  }
-  if (url.username || url.password) {
-    throw new MimoTtsError("mimo_bad_url", "baseUrl must not include credentials");
-  }
-  const suffix = "/chat/completions";
-  const noSlash = url.pathname.replace(/\/+$/, "");
-  const base = noSlash.endsWith(suffix) ? noSlash.slice(0, -suffix.length) : noSlash;
-  url.pathname = `${base}${suffix}`;
-  return url.toString();
-}
-function extractMimoAudio(body) {
-  if (typeof body !== "object" || body === null) return null;
-  const choices = body.choices;
-  if (!Array.isArray(choices) || choices.length === 0) return null;
-  const message = choices[0].message;
-  if (typeof message !== "object" || message === null) return null;
-  const audio = message.audio;
-  if (typeof audio !== "object" || audio === null) return null;
-  const data = audio.data;
-  return typeof data === "string" && data.length > 0 ? data : null;
-}
-function decodeBase64Audio(data) {
-  const raw = data.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
-  if (raw.length === 0 || raw.length % 4 === 1) {
-    throw new MimoTtsError("mimo_bad_audio", "audio payload is not valid base64");
-  }
-  const padLen = raw.length % 4 === 0 ? 0 : 4 - raw.length % 4;
-  const clean = padLen > 0 ? raw + "=".repeat(padLen) : raw;
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) {
-    throw new MimoTtsError("mimo_bad_audio", "audio payload is not valid base64");
-  }
-  return Buffer.from(clean, "base64");
-}
-var MimoTtsEngine2 = class {
-  voice;
-  rate;
-  url;
-  configError;
-  format;
-  timeoutMs;
-  cooldownMs;
-  fetchImpl;
-  now;
-  fallbackEngine = null;
-  inflight = /* @__PURE__ */ new Set();
-  closed = false;
-  downUntil = 0;
-  lastError;
-  lastMime;
-  options;
-  constructor(options) {
-    this.options = options;
-    let url = null;
-    try {
-      if (!options.apiKey?.trim()) {
-        throw new MimoTtsError("mimo_not_configured", "mimo apiKey is not configured");
-      }
-      url = mimoChatUrl(options.baseUrl?.trim() || MIMO_DEFAULT_BASE_URL2);
-    } catch (e) {
-      this.configError = e instanceof MimoTtsError ? e : new MimoTtsError("mimo_bad_url", "bad baseUrl");
-      url = null;
-    }
-    this.url = url;
-    this.voice = (options.voice ?? "").trim() || MIMO_DEFAULT_VOICE2;
-    this.format = options.responseFormat ?? "wav";
-    this.timeoutMs = options.timeoutMs ?? 8e3;
-    this.cooldownMs = options.cooldownMs ?? 3e4;
-    this.fetchImpl = options.fetchImpl ?? fetch;
-    this.now = options.now ?? Date.now;
-    this.lastMime = MIME2[this.format];
-  }
-  get mime() {
-    return this.lastMime;
-  }
-  updateVoice(voice, rate) {
-    this.voice = voice.trim() || this.options.voice?.trim() || MIMO_DEFAULT_VOICE2;
-    if (rate !== void 0 && Number.isFinite(rate)) this.rate = rate;
-  }
-  /** 合成并**随结果返回**本句专属 MIME（B6：不从共享 this.lastMime 事后回读，并发异构容器不串味）。 */
-  async synthesizeWithMime(text, options = {}) {
-    if (this.closed) throw new MimoTtsError("mimo_closed", "remote TTS engine closed");
-    const input = stripEmotionTags(text).replace(/\s+/g, " ").trim();
-    if (input === "") return { buf: Buffer.alloc(0), mime: this.lastMime };
-    if (this.now() >= this.downUntil) {
-      try {
-        const res = await this.remote(input, options);
-        this.lastError = void 0;
-        return res;
-      } catch (e) {
-        if (this.closed) throw new MimoTtsError("mimo_closed", "remote TTS engine closed");
-        if (e.name === "AbortError" && !(e instanceof MimoTtsError)) throw e;
-        const err = e instanceof MimoTtsError ? e : new MimoTtsError("mimo_unreachable", String(e));
-        this.lastError = err;
-        this.downUntil = this.now() + this.cooldownMs;
-        if (!this.options.fallback) throw err;
-        console.warn(`[dsh-voice-mode] remote TTS failed, using the local fallback for ${this.cooldownMs} ms: ${redactSecrets(err)}`);
-      }
-    }
-    if (this.closed) throw new MimoTtsError("mimo_closed", "remote TTS engine closed");
-    return this.viaFallback(text, options);
-  }
-  async synthesize(text, options = {}) {
-    return (await this.synthesizeWithMime(text, options)).buf;
-  }
-  /** 自然语言风格指令：配置的 instructions + 语速（MiMo 无 speed 字段，语速走风格控制）。 */
-  styleInstruction(rate) {
-    const parts = [];
-    const base = (this.options.instructions ?? "").trim();
-    if (base) parts.push(base);
-    if (rate !== void 0 && Number.isFinite(rate) && rate > 0 && rate !== 1) {
-      parts.push(mimoSpeedInstruction(rate));
-    }
-    return parts.join("; ");
-  }
-  async remote(input, options) {
-    if (this.url === null) throw this.configError;
-    const messages = [];
-    const instruction = this.styleInstruction(options.rate ?? this.rate);
-    if (instruction) messages.push({ role: "user", content: instruction });
-    messages.push({ role: "assistant", content: input });
-    const body = {
-      model: (this.options.model ?? "").trim() || MIMO_DEFAULT_MODEL2,
-      messages,
-      audio: { voice: (options.voice || this.voice).trim(), format: this.format },
-      stream: false
-    };
-    const headers = { "content-type": "application/json" };
-    headers["api-key"] = (this.options.apiKey ?? "").trim();
-    const ac = new AbortController();
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      ac.abort();
-    }, this.timeoutMs);
-    this.inflight.add(ac);
-    try {
-      const res = await this.fetchImpl(this.url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: ac.signal,
-        redirect: "error"
-      });
-      if (!res.ok) {
-        const rawErr = await readMimoBytes(res, MAX_ERROR_BYTES3, true).then((b) => b.toString("utf8"), () => "");
-        const detail = redactBodySnippet(rawErr);
-        throw new MimoTtsError("mimo_http_error", `HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
-      }
-      const rawJson = (await readMimoBytes(res, MAX_JSON_BYTES, false)).toString("utf8");
-      let parsed;
-      try {
-        parsed = JSON.parse(rawJson);
-      } catch {
-        throw new MimoTtsError("mimo_bad_payload", "non-JSON response from MiMo TTS");
-      }
-      const data = extractMimoAudio(parsed);
-      if (!data) throw new MimoTtsError("mimo_empty_audio", "empty audio");
-      const buf = decodeBase64Audio(data);
-      if (buf.length === 0) throw new MimoTtsError("mimo_empty_audio", "empty audio");
-      const ctype = (res.headers.get("content-type") ?? "").toLowerCase();
-      const sniffed = sniffAudioMime2(buf, "");
-      let mime;
-      if (sniffed) mime = sniffed;
-      else if (ctype.startsWith("audio/")) mime = ctype.split(";")[0].trim();
-      else throw new MimoTtsError("mimo_bad_payload", `non-audio response (content-type: ${ctype || "none"})`);
-      this.lastMime = mime;
-      return { buf, mime };
-    } catch (e) {
-      if (timedOut) throw new MimoTtsError("mimo_timeout", `no audio within ${this.timeoutMs} ms`);
-      throw e;
-    } finally {
-      clearTimeout(timer);
-      this.inflight.delete(ac);
-    }
-  }
-  async viaFallback(text, options) {
-    if (this.closed) throw new MimoTtsError("mimo_closed", "remote TTS engine closed");
-    if (!this.options.fallback) {
-      throw this.lastError ?? new MimoTtsError("mimo_unreachable", "remote TTS unavailable");
-    }
-    this.fallbackEngine ??= this.options.fallback();
-    const fb = this.fallbackEngine;
-    const rateOpt = { rate: options.rate ?? this.rate };
-    const res = fb.synthesizeWithMime ? await fb.synthesizeWithMime(text, rateOpt) : { buf: await fb.synthesize(text, rateOpt), mime: fb.mime };
-    this.lastMime = res.mime;
-    return res;
-  }
-  interrupt() {
-    for (const ac of this.inflight) ac.abort();
-    this.inflight.clear();
-    this.fallbackEngine?.interrupt?.();
-  }
-  status() {
-    const err = this.lastError ?? this.configError;
-    const fallingBack = this.now() < this.downUntil;
-    return {
-      engine: "mimo",
-      // 冷却期（远程失败后走本地回退）同样视为非就绪，与 openai 引擎同口径。
-      ready: !fallingBack && !this.configError,
-      loading: false,
-      error: err?.message,
-      errorCode: err?.code,
-      keyPresent: Boolean(this.options.apiKey && this.options.apiKey.trim().length > 0)
-    };
-  }
-  async close() {
-    this.closed = true;
-    this.interrupt();
-    const fb = this.fallbackEngine;
-    this.fallbackEngine = null;
-    await fb?.close();
-  }
-};
-
 // src/settings-store.ts
 import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir as homedir2 } from "node:os";
-import { dirname, join as join5 } from "node:path";
+import { homedir as homedir3 } from "node:os";
+import { dirname, join as join6 } from "node:path";
 var SETTINGS_FILE_NAME = "voice-mode.settings.json";
 function settingsFilePath(profileHome) {
-  const home = typeof profileHome === "string" && profileHome ? profileHome : process.env.DSH_HOME || join5(homedir2(), ".dsh");
-  return join5(home, SETTINGS_FILE_NAME);
+  const home = typeof profileHome === "string" && profileHome ? profileHome : process.env.DSH_HOME || join6(homedir3(), ".dsh");
+  return join6(home, SETTINGS_FILE_NAME);
 }
 function pickKnownKeys(input, keys) {
   const out = {};
@@ -5029,7 +4515,7 @@ function parseLegacyVoiceSection(text) {
 function readLegacyVoiceSettings(dir, keys) {
   for (const name2 of ["settings.yaml", "settings.yaml.imported"]) {
     try {
-      const parsed = parseLegacyVoiceSection(readFileSync(join5(dir, name2), "utf8"));
+      const parsed = parseLegacyVoiceSection(readFileSync(join6(dir, name2), "utf8"));
       const picked = pickKnownKeys(parsed, keys);
       if (Object.keys(picked).length > 0) return picked;
     } catch {
@@ -5037,13 +4523,6 @@ function readLegacyVoiceSettings(dir, keys) {
   }
   return {};
 }
-
-// src/voice-defaults.ts
-var DEFAULT_SILENCE_MS = 500;
-var AUTO_SEND_DELAY = { defaultMs: 20, minMs: 0, maxMs: 5e3 };
-var DEFAULT_TTS_ENGINE = "edge";
-var DEFAULT_EDGE_VOICE = "zh-CN-XiaoxiaoNeural";
-var DEFAULT_KOKORO_MODEL = "fp32";
 
 // src/index.ts
 var name = "voice-mode";
@@ -5076,10 +4555,9 @@ var respondJson2 = (res, status, payload) => {
 var VOICE_SPOKEN_SECTION = "voice-mode:spoken-format";
 var VOICE_SPOKEN_SECTION_ORDER = 10300;
 var inject = ["webServer", "settings", "sessions", "tools", "systemPrompt"];
-var defaultModelCacheDir = () => process.platform === "win32" ? join6(process.env.LOCALAPPDATA ?? join6(homedir3(), "AppData", "Local"), "dsh-voice-mode", "models") : join6(homedir3(), ".cache", "dsh-voice-mode", "models");
+var defaultModelCacheDir = () => process.platform === "win32" ? join7(process.env.LOCALAPPDATA ?? join7(homedir4(), "AppData", "Local"), "dsh-voice-mode", "models") : join7(homedir4(), ".cache", "dsh-voice-mode", "models");
 var VOICE_SETTINGS_DEFAULTS = {
   ttsEngine: DEFAULT_TTS_ENGINE,
-  kokoroModel: DEFAULT_KOKORO_MODEL,
   voice: DEFAULT_EDGE_VOICE,
   rate: 1.1,
   interruptLevel: 0,
@@ -5100,10 +4578,10 @@ var VOICE_SETTINGS_DEFAULTS = {
   shortcut: "Ctrl+Shift+V",
   composerShortcut: "Alt+Enter",
   spokenFormat: true,
-  senseVoice: true,
+  asrModel: DEFAULT_ASR_MODEL,
+  retranscribe: DEFAULT_RETRANSCRIBE,
   wakeWord: "",
   toolBeep: false,
-  senseITN: true,
   // 批 3：captionFontSize 默认 0（12px），与现状 client.tsx 外层 fontSize:12 视觉零变化；
   //   captionMaxWidth 默认 1（70vw）：视口 <686px 时窄于现状 480px；≈686px 时接近；>686px 时宽于 480px（取舍见 schema description）。
   captionFontSize: 0,
@@ -5129,7 +4607,6 @@ var VOICE_SETTINGS_DEFAULTS = {
 };
 var DESC = {
   ttsEngine: en.descTtsEngine,
-  kokoroModel: en.descKokoroModel,
   voice: en.descVoice,
   rate: en.descRate,
   interruptLevel: en.descInterrupt,
@@ -5148,10 +4625,10 @@ var DESC = {
   echoGateDb: en.descEchoGate,
   shortcut: en.descShortcut,
   spokenFormat: en.descSpokenFormat,
-  senseVoice: en.descSenseVoice,
+  asrModel: en.descAsrModel,
+  retranscribe: en.descRetranscribe,
   wakeWord: en.descWakeWord,
   toolBeep: en.descToolBeep,
-  senseITN: en.descSenseITN,
   captionFontSize: en.descCaptionFontSize,
   captionMaxWidth: en.descCaptionMaxWidth,
   backchannelYield: en.descBackchannelYield,
@@ -5162,18 +4639,15 @@ var DESC = {
   openaiModel: en.descOpenaiModel,
   openaiApiKey: en.descOpenaiApiKey,
   openaiApiKeys: en.descOpenaiApiKeys,
-  mimoApiKey: en.descMimoApiKey,
   asrReplacements: en.descAsrReplacements,
   yieldMs: en.descYieldMs
 };
+var asrModelChoices = () => ASR_MODELS.map((model) => z2.const(model));
 function createVoiceSettingsSchema(defs) {
   const d = { ...VOICE_SETTINGS_DEFAULTS, ...defs };
   return z2.object({
-    ttsEngine: z2.union(TTS_ENGINE_KINDS2.map((k) => z2.const(k))).default(d.ttsEngine).description(
+    ttsEngine: z2.union(TTS_ENGINE_KINDS.map((k) => z2.const(k))).default(d.ttsEngine).description(
       DESC.ttsEngine
-    ),
-    kokoroModel: z2.union([z2.const("int8"), z2.const("fp32")]).default(d.kokoroModel).description(
-      DESC.kokoroModel
     ),
     voice: z2.string().default(d.voice).description(
       DESC.voice
@@ -5200,10 +4674,10 @@ function createVoiceSettingsSchema(defs) {
     ),
     shortcut: z2.string().default(d.shortcut).description(DESC.shortcut),
     spokenFormat: z2.boolean().default(d.spokenFormat).description(DESC.spokenFormat),
-    senseVoice: z2.boolean().default(d.senseVoice).description(DESC.senseVoice),
+    asrModel: z2.union(asrModelChoices()).default(d.asrModel).description(DESC.asrModel),
+    retranscribe: z2.boolean().default(d.retranscribe).description(DESC.retranscribe),
     wakeWord: z2.string().default(d.wakeWord).description(DESC.wakeWord),
     toolBeep: z2.boolean().default(d.toolBeep).description(DESC.toolBeep),
-    senseITN: z2.boolean().default(d.senseITN).description(DESC.senseITN),
     captionFontSize: z2.union([z2.const(0), z2.const(1), z2.const(2), z2.const(3)]).default(d.captionFontSize).description(
       DESC.captionFontSize
     ),
@@ -5232,7 +4706,7 @@ function createVoiceSettingsSchema(defs) {
     openaiApiKey: z2.string().role("secret").default(d.openaiApiKey).description(DESC.openaiApiKey),
     // Q2 Key 跟预设走：面板按预设存的 key 表（值须为字符串；非字符串由 zod 拒收回 400）。
     openaiApiKeys: z2.dict(z2.string()).default(d.openaiApiKeys ?? {}).description(DESC.openaiApiKeys),
-    mimoApiKey: z2.string().role("secret").default(d.mimoApiKey).description(DESC.mimoApiKey),
+    mimoApiKey: z2.string().role("secret").default(d.mimoApiKey).description("Legacy MiMo credential retained on the host for compatibility."),
     // P1-3：用户纠错词表（默认空；非法条目由 zod 整表拒绝，POST 回 400；上限 200 条与设置卡片一致，防超大覆盖层）。
     asrReplacements: z2.array(AsrReplacementSchema).max(200).default(d.asrReplacements).description(
       DESC.asrReplacements
@@ -5252,28 +4726,15 @@ var OpenAiTtsConfig = z2.object({
   instructions: z2.string().default("").description("Optional style instructions for models that accept them."),
   responseFormat: z2.union([z2.const("mp3"), z2.const("wav")]).default("mp3"),
   timeoutMs: z2.number().min(1e3).max(6e4).default(8e3).description("Per-sentence timeout; slower counts as unavailable."),
-  fallback: z2.union([z2.const("none"), z2.const("vits"), z2.const("kokoro")]).default("none").description("Local engine used while the server is unreachable or slow."),
-  fallbackVoice: z2.string().default("").description("Voice for the fallback engine (empty = its default).")
-});
-var MimoTtsConfig = z2.object({
-  apiKey: z2.string().role("secret").default("").description("MiMo API key (sent as the api-key header; never reuse another vendor key here)."),
-  baseUrl: z2.string().default("https://api.xiaomimimo.com/v1").description("MiMo API base URL; defaults to the official endpoint."),
-  model: z2.string().default("mimo-v2.5-tts").description("Model id: mimo-v2.5-tts / mimo-v2.5-tts-voicedesign / mimo-v2.5-tts-voiceclone."),
-  voice: z2.string().default("mimo_default").description("Preset voice id (the voice setting overrides it)."),
-  instructions: z2.string().default("").description("Natural-language style instruction (emotion, dialect, pace)."),
-  responseFormat: z2.union([z2.const("wav"), z2.const("mp3")]).default("wav").description("Container format; raw pcm is not supported because it cannot be labelled with a decodable MIME."),
-  timeoutMs: z2.number().min(1e3).max(6e4).default(8e3).description("Per-sentence timeout; slower counts as unavailable."),
-  fallback: z2.union([z2.const("none"), z2.const("vits"), z2.const("kokoro")]).default("none").description("Local engine used while the server is unreachable or slow."),
+  fallback: z2.union([z2.const("none"), z2.const("kokoro"), z2.const("moss"), z2.const("vits")]).default("none").description("Local engine used while the server is unreachable or slow."),
   fallbackVoice: z2.string().default("").description("Voice for the fallback engine (empty = its default).")
 });
 var Config = z2.object({
   enabled: z2.boolean().default(true),
   cacheDir: z2.string().default(defaultModelCacheDir()),
   modelHost: z2.string().default("https://huggingface.co"),
-  ttsEngine: z2.union(TTS_ENGINE_KINDS2.map((k) => z2.const(k))).default(VOICE_SETTINGS_DEFAULTS.ttsEngine),
+  ttsEngine: z2.union([...TTS_ENGINE_KINDS, ...LEGACY_TTS_ENGINE_KINDS].map((k) => z2.const(k))).default(VOICE_SETTINGS_DEFAULTS.ttsEngine),
   openaiTts: OpenAiTtsConfig,
-  mimoTts: MimoTtsConfig,
-  kokoroModel: z2.union([z2.const("int8"), z2.const("fp32")]).default(VOICE_SETTINGS_DEFAULTS.kokoroModel),
   allowLan: z2.boolean().default(false),
   asrReplacements: z2.array(AsrReplacementSchema).default([]),
   allowCustomModelHost: z2.boolean().default(false),
@@ -5307,10 +4768,11 @@ var Config = z2.object({
   shortcut: z2.string().default("Ctrl+Shift+V"),
   composerShortcut: z2.string().default("Alt+Enter"),
   spokenFormat: z2.boolean().default(true),
-  senseVoice: z2.boolean().default(true),
+  asrModel: z2.union([...asrModelChoices(), z2.const("zipformer")]).default(DEFAULT_ASR_MODEL),
+  retranscribe: z2.boolean(),
+  senseVoice: z2.boolean(),
   wakeWord: z2.string().default(""),
   toolBeep: z2.boolean().default(false),
-  senseITN: z2.boolean().default(true),
   captionFontSize: z2.union([z2.const(0), z2.const(1), z2.const(2), z2.const(3)]).default(0),
   captionMaxWidth: z2.union([z2.const(0), z2.const(1), z2.const(2)]).default(1),
   backchannelYield: z2.boolean().default(true),
@@ -5324,7 +4786,6 @@ var Config = z2.object({
 function voiceSettingsFromConfig(config) {
   const {
     ttsEngine,
-    kokoroModel,
     voice,
     rate,
     interruptLevel,
@@ -5343,10 +4804,11 @@ function voiceSettingsFromConfig(config) {
     shortcut,
     composerShortcut,
     spokenFormat,
+    asrModel,
+    retranscribe,
     senseVoice,
     wakeWord,
     toolBeep,
-    senseITN,
     captionFontSize,
     captionMaxWidth,
     backchannelYield,
@@ -5355,10 +4817,10 @@ function voiceSettingsFromConfig(config) {
     llmCorrect,
     asrReplacements
   } = config;
+  const tts = migrateTtsSettings({ ttsEngine, voice });
   return {
-    ttsEngine,
-    kokoroModel,
-    voice,
+    ttsEngine: asTtsEngineKind(tts.ttsEngine),
+    voice: tts.voice,
     rate,
     interruptLevel,
     silenceMs,
@@ -5376,10 +4838,10 @@ function voiceSettingsFromConfig(config) {
     shortcut,
     composerShortcut,
     spokenFormat,
-    senseVoice,
     wakeWord,
     toolBeep,
-    senseITN,
+    asrModel: isAsrModel(asrModel) ? asrModel : DEFAULT_ASR_MODEL,
+    retranscribe: retranscribe ?? senseVoice ?? DEFAULT_RETRANSCRIBE,
     captionFontSize,
     captionMaxWidth,
     backchannelYield,
@@ -5399,6 +4861,7 @@ function voiceSettingsFromConfig(config) {
 }
 function apply(ctx, config) {
   let activeVoiceSession = null;
+  let activeAsrModel = null;
   let focusedSessionId = null;
   let focusedTabId = null;
   let activeTabId = null;
@@ -5491,6 +4954,7 @@ function apply(ctx, config) {
   let settingsScopeRef = null;
   let vset;
   const SETTING_KEYS = Object.keys(VOICE_SETTINGS_DEFAULTS);
+  const LEGACY_SETTING_KEYS = [...SETTING_KEYS, "senseVoice", "senseITN", "kokoroModel"];
   const profileHome = (() => {
     try {
       return ctx.get?.("profileContext")?.home;
@@ -5499,7 +4963,7 @@ function apply(ctx, config) {
     }
   })();
   const settingsFile = settingsFilePath(profileHome);
-  const resolveSettings = (o) => createVoiceSettingsSchema(voiceSettingsFromConfig(config))(o);
+  const resolveSettings = (o) => createVoiceSettingsSchema(voiceSettingsFromConfig(config))(migrateAsrSettings(o));
   let overrides = {};
   if (useLegacySettings && legacySettings && typeof legacySettings.register === "function") {
     const settingsScope = legacySettings.register.call(
@@ -5512,7 +4976,7 @@ function apply(ctx, config) {
         base: voiceSettingsFromConfig(config)
       }
     );
-    const fromScope = settingsScope.get() ?? {};
+    const fromScope = migrateTtsSettings(settingsScope.get() ?? {});
     try {
       vset = resolveSettings(fromScope);
     } catch (e) {
@@ -5531,18 +4995,19 @@ function apply(ctx, config) {
     }
     settingsScopeRef = settingsScope;
   } else {
-    const loaded = readOverrides(settingsFile, SETTING_KEYS);
+    const loaded = readOverrides(settingsFile, LEGACY_SETTING_KEYS);
     if (loaded.warn) console.warn(`[dsh-voice-mode] ignoring settings overlay ${settingsFile}: ${redactSecrets(loaded.warn)}`);
     let migrated = false;
     if (!loaded.exists) {
-      const legacy = readLegacyVoiceSettings(dirname2(settingsFile), SETTING_KEYS);
+      const legacy = readLegacyVoiceSettings(dirname2(settingsFile), LEGACY_SETTING_KEYS);
       if (Object.keys(legacy).length > 0) {
         loaded.values = legacy;
         migrated = true;
       }
     }
     const valid = {};
-    for (const [k, v] of Object.entries(loaded.values)) {
+    migrated ||= loaded.values.asrModel === "zipformer" || "senseVoice" in loaded.values || "senseITN" in loaded.values || "kokoroModel" in loaded.values || isLegacyTtsEngine(loaded.values.ttsEngine);
+    for (const [k, v] of Object.entries(migrateTtsSettings(migrateAsrSettings(loaded.values)))) {
       try {
         resolveSettings({ [k]: v });
         valid[k] = v;
@@ -5556,7 +5021,7 @@ function apply(ctx, config) {
       if (migrated) {
         try {
           writeOverrides(settingsFile, valid);
-          console.log(`[dsh-voice-mode] migrated ${Object.keys(valid).length} setting(s) from the legacy settings.yaml to ${settingsFile}`);
+          console.log(`[dsh-voice-mode] migrated ${Object.keys(valid).length} legacy setting(s) to ${settingsFile}`);
         } catch (e) {
           console.warn(`[dsh-voice-mode] legacy settings migration could not be saved (still in effect for this run): ${redactSecrets(e)}`);
         }
@@ -5580,12 +5045,10 @@ function apply(ctx, config) {
   const asr = createAsrRuntime({
     cacheDir: config.cacheDir,
     modelHost: () => vset.modelHost,
-    // P4：SenseVoice 定稿重译开关（实时读取，关闭则不下载/不创建模型）。
-    senseVoice: () => vset.senseVoice,
+    asrModel: () => activeAsrModel ?? vset.asrModel,
+    retranscribe: () => vset.retranscribe,
     // 断句静音阈值（实时读取）：端点 VAD minSilenceDuration 跟随设置。
     silenceMs: () => vset.silenceMs,
-    // 批 2：SenseVoice ITN 实时读取；变更触发 worker 重建。
-    senseITN: () => vset.senseITN,
     allowCustomHost: config.allowCustomModelHost,
     broadcast,
     // 批 7N（ADR-0006）：打断方式 getter（实时读设置）；manual 模式下 feed 需 manualPressed=true。
@@ -5610,38 +5073,10 @@ function apply(ctx, config) {
     toggleGen++;
     asr.dispose();
   });
-  const warmupAsrIfCached = () => {
-    if (!config.enabled) return;
-    const st = asr.modelStatus();
-    if (!st.asr.ready || !st.vad.ready) return;
-    if (st.sense.enabled && !st.sense.ready) return;
-    void asr.warmup();
-  };
-  warmupAsrIfCached();
   const makeEngine = (kind) => {
     if (kind === "edge") return new EdgeTtsEngine(vset.voice, vset.rate);
-    if (kind === "mimo") {
-      const m = config.mimoTts;
-      const fb = m.fallback;
-      return new MimoTtsEngine2({
-        // 设置卡片里填的 key 优先（留空则回落到配置文件 mimoTts.apiKey）；key 只在宿主侧。
-        apiKey: (vset.mimoApiKey ?? "").trim() || m.apiKey,
-        baseUrl: m.baseUrl,
-        model: m.model,
-        voice: m.voice,
-        instructions: m.instructions,
-        responseFormat: m.responseFormat,
-        timeoutMs: m.timeoutMs,
-        fallback: fb === "none" ? void 0 : () => {
-          const engine = makeEngine(fb === "vits" ? "vits" : "kokoro");
-          if (m.fallbackVoice) engine.updateVoice(m.fallbackVoice, vset.rate);
-          return engine;
-        }
-      });
-    }
     if (kind === "openai") {
       const o = config.openaiTts;
-      const fallbackKind = o.fallback;
       const resolved = resolveOnlineTts(
         {
           presetId: vset.openaiPreset ?? "",
@@ -5662,31 +5097,21 @@ function apply(ctx, config) {
         instructions: o.instructions || void 0,
         responseFormat: o.responseFormat,
         timeoutMs: o.timeoutMs,
-        fallback: fallbackKind === "none" ? void 0 : () => {
-          const local = makeEngine(fallbackKind);
-          if (o.fallbackVoice) local.updateVoice(o.fallbackVoice, vset.rate);
+        fallback: o.fallback === "none" ? void 0 : () => {
+          const local = makeEngine("kokoro");
+          if (o.fallbackVoice && o.fallback !== "moss") local.updateVoice(o.fallbackVoice, vset.rate);
           return local;
         }
       });
     }
-    if (kind === "kokoro") {
-      return createSherpaKokoroEngine({
-        cacheDir: config.cacheDir,
-        modelHost: normalizedModelHost,
-        allowCustomHost: config.allowCustomModelHost,
-        model: vset.kokoroModel,
-        broadcast
-      });
-    }
-    return createSherpaVitsEngine({
+    return createSherpaKokoroEngine({
       cacheDir: config.cacheDir,
       modelHost: normalizedModelHost,
       allowCustomHost: config.allowCustomModelHost,
       broadcast
     });
   };
-  let engineKind = asTtsEngineKind2(vset.ttsEngine ?? config.ttsEngine);
-  let activeKokoroModel = vset.kokoroModel;
+  let engineKind = vset.ttsEngine;
   const queue = new TtsQueue({
     engine: makeEngine(engineKind),
     onError: (sessionId) => broadcast("tts-error", { sessionId }),
@@ -5703,7 +5128,6 @@ function apply(ctx, config) {
   });
   const ttsKeyState = () => {
     const st = queue.status();
-    if (st.engine === "mimo") return { keyRequired: true, keyPresent: st.keyPresent === true };
     if (st.engine === "openai") return { keyRequired: presetRequiresKey(vset.openaiPreset), keyPresent: st.keyPresent === true };
     return { keyRequired: false, keyPresent: false };
   };
@@ -5763,9 +5187,7 @@ function apply(ctx, config) {
     text: ({ agent }) => agent ? playbackContexts.get(agent.id) ?? "" : ""
   });
   const checkRemoteConfig = (kind) => {
-    if (kind === "mimo" && !((vset.mimoApiKey ?? "").trim() || config.mimoTts?.apiKey)) {
-      console.warn("[dsh-voice-mode] tts engine is mimo but no key is configured (settings or mimoTts.apiKey): synthesis will fail (falls back to local if configured)");
-    } else if (kind === "openai") {
+    if (kind === "openai") {
       const o = config.openaiTts;
       const r = resolveOnlineTts(
         { presetId: vset.openaiPreset ?? "", baseUrl: vset.openaiBaseUrl ?? "", model: vset.openaiModel ?? "", apiKey: vset.openaiApiKey ?? "", apiKeys: vset.openaiApiKeys ?? {}, voice: vset.voice },
@@ -5789,26 +5211,16 @@ function apply(ctx, config) {
     }
     vset = next;
     broadcast("display", displaySettings());
-    const reason = engineRebuildReason(prev, next, engineKind, activeKokoroModel);
+    const reason = engineRebuildReason(prev, next, engineKind);
     if (reason === "engine-switch") {
       engineKind = next.ttsEngine;
-      if (engineKind === "kokoro") activeKokoroModel = next.kokoroModel;
       checkRemoteConfig(engineKind);
       queue.setEngine(makeEngine(engineKind));
-    } else if (reason === "mimo-key") {
-      checkRemoteConfig("mimo");
-      queue.setEngine(makeEngine("mimo"));
-    } else if (reason === "kokoro-model") {
-      activeKokoroModel = next.kokoroModel;
-      queue.setEngine(makeEngine("kokoro"));
     } else if (reason === "openai-config") {
       checkRemoteConfig("openai");
       queue.setEngine(makeEngine("openai"));
     }
     queue.updateVoice(next.voice, next.rate);
-    if (next.senseITN !== prev.senseITN || next.senseVoice !== prev.senseVoice) {
-      asr.markStale();
-    }
     if (JSON.stringify(next.asrReplacements ?? []) !== JSON.stringify(prev.asrReplacements ?? [])) {
       rebuildReplacer(next.asrReplacements ?? []);
     }
@@ -5848,6 +5260,7 @@ function apply(ctx, config) {
       ownerYieldTimer = null;
     }
     activeVoiceSession = null;
+    activeAsrModel = null;
     activeTabId = null;
     queue.cancel(sid);
     asr.reset(sid);
@@ -5984,7 +5397,8 @@ function apply(ctx, config) {
           // P1-2：入口探针还要判「预设音色」。ttsEngine 本就在下方载荷里；
           // 此前探针只能读设置卡快照——0.1.7+ 只有首个订阅者才触发加载，未开过设置的用户
           // 快照恒 loading，探针从未生效（T5 审计 B①）。这里补 openaiPreset 即可闭环。
-          senseVoice: vset.senseVoice,
+          asrModel: activeAsrModel ?? vset.asrModel,
+          retranscribe: vset.retranscribe,
           interruptLevel: currentInterrupt(),
           silenceMs: vset.silenceMs,
           idleTimeoutMinutes: vset.idleTimeoutMinutes,
@@ -6011,7 +5425,6 @@ function apply(ctx, config) {
           bargeInSalvage: vset.bargeInSalvage,
           llmCorrect: vset.llmCorrect,
           yieldMs: vset.yieldMs,
-          senseITN: vset.senseITN,
           cacheDir: config.cacheDir,
           ttsEngine: currentEngine(),
           openaiPreset: vset.openaiPreset,
@@ -6180,9 +5593,10 @@ function apply(ctx, config) {
               respondJson2(res, 403, { code: "unknown_session", error: "unknown session" });
               return;
             }
+            const nextAsrModel = recover && activeVoiceSession === sessionId ? activeAsrModel ?? vset.asrModel : vset.asrModel;
             const myToggleGen = ++toggleGen;
             enteringToggles.add(sessionId);
-            await asr.warmupSense();
+            await asr.warmupAsr(nextAsrModel);
             const enterStale = pluginDisposed || myToggleGen !== toggleGen;
             enteringToggles.delete(sessionId);
             if (enterStale) {
@@ -6194,6 +5608,7 @@ function apply(ctx, config) {
             if (lastVoiceSessionEndedByTool === sessionId) lastVoiceSessionEndedByTool = null;
             const previous = activeVoiceSession;
             activeVoiceSession = sessionId;
+            activeAsrModel = nextAsrModel;
             activeVoiceLang = normalizePromptLang(langRaw);
             activeTabId = tabId ?? null;
             if (ownerYieldTimer) {
@@ -6205,6 +5620,7 @@ function apply(ctx, config) {
               asr.reset(previous);
               clearTurnState(previous);
             }
+            asr.releaseUnusedQwen(nextAsrModel);
             broadcast("mode", { active: activeVoiceSession, ownerTabId: activeTabId });
           } else {
             if (activeVoiceSession === sessionId || enteringToggles.has(sessionId)) toggleGen++;
@@ -6256,20 +5672,28 @@ function apply(ctx, config) {
         }
         collectBody(req, res, MAX_JSON_BODY, (body) => {
           let kind = "asr";
+          let qwenModel;
           try {
             const p2 = JSON.parse(body || "{}");
             if (p2.kind === void 0) {
-            } else if (p2.kind === "vad" || p2.kind === "sense" || p2.kind === "asr") {
+            } else if (p2.kind === "vad" || p2.kind === "asr" || p2.kind === "qwen") {
               kind = p2.kind;
             } else {
               respondJson2(res, 400, { code: "bad_request", error: "invalid kind" });
               return;
             }
+            if (p2.model !== void 0) {
+              if (kind !== "qwen" || !isAsrModel(p2.model)) {
+                respondJson2(res, 400, { code: "bad_request", error: "invalid Qwen ASR model" });
+                return;
+              }
+              qwenModel = p2.model;
+            }
           } catch {
             respondJson2(res, 400, { code: "bad_request", error: "invalid json" });
             return;
           }
-          void asr.retryModel(kind).then((done) => {
+          void asr.retryModel(kind, qwenModel).then((done) => {
             respondJson2(res, 200, { ok: done, kind });
           }).catch((e) => {
             console.warn(`[dsh-voice-mode] model retry failed: ${redactSecrets(e)}`);
@@ -6304,11 +5728,10 @@ function apply(ctx, config) {
           return;
         }
         collectBody(req, res, MAX_JSON_BODY, (body) => {
-          let engine = "vits";
+          const engine = "kokoro";
           try {
             const p2 = JSON.parse(body || "{}");
-            if (isLocalEngine(p2.engine)) engine = p2.engine;
-            else {
+            if (p2.engine !== engine) {
               respondJson2(res, 400, { code: "bad_request", error: "invalid engine" });
               return;
             }
@@ -6316,8 +5739,7 @@ function apply(ctx, config) {
             respondJson2(res, 400, { code: "bad_request", error: "invalid json" });
             return;
           }
-          const dirs = engine === "kokoro" ? [kokoroModelDir("int8"), kokoroModelDir("fp32")].map((d) => join6(config.cacheDir, d)) : [join6(config.cacheDir, TTS_MODEL_REPO)];
-          void Promise.all(dirs.map((dir) => rm(dir, { recursive: true, force: true }))).then(() => {
+          void rm(join7(config.cacheDir, KOKORO_MODEL_DIR_FP32), { recursive: true, force: true }).then(() => {
             if (engineKind === engine) {
               queue.setEngine(makeEngine(engine));
               queue.updateVoice(vset.voice, vset.rate);
@@ -6356,7 +5778,7 @@ function apply(ctx, config) {
           return;
         }
         collectBody(req, res, MAX_JSON_BODY, (body) => {
-          let engine = "vits";
+          let engine;
           try {
             const p2 = JSON.parse(body || "{}");
             if (isLocalEngine(p2.engine)) engine = p2.engine;
@@ -6844,7 +6266,6 @@ async function* tapActiveStream(sessionId, inner, queue, broadcast, onTurn, spea
 }
 export {
   Config,
-  MimoTtsConfig,
   OpenAiTtsConfig,
   VoiceSettingsSchema,
   apply,

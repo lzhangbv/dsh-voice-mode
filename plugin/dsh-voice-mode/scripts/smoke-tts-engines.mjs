@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * 朗读引擎冒烟：对运行中的宿主，依次切换 vits / kokoro 并经 /voice-mode/preview 真实合成，断言返回有效音频。
+ * 朗读引擎冒烟：对运行中的宿主，切换到 Kokoro FP32 并经 /voice-mode/preview 真实合成，断言返回有效音频。
  * 用法：node scripts/smoke-tts-engines.mjs <宿主 URL> [--electron]
  *   --electron：宿主是 Electron RunAsNode（官方桌面端同款）。此时 Kokoro 需要另找真 Node（src/tts-runtime.ts）；
  *   PATH 上无真 Node 时，应得到可操作的失败（502），而不是挂死或原生异常。
- * 前置：本机已缓存 vits / kokoro 模型（否则首次合成会下载，耗时长）。仅 0.1.7+ 路径（POST /settings）可切引擎；≤0.1.6 跳过。
+ * 前置：本机已缓存 Kokoro FP32 模型（否则首次合成会下载，耗时长）。仅 0.1.7+ 路径（POST /settings）可切引擎；≤0.1.6 跳过。
  * Edge 需外网，不在此脚本范围（其合成路径是纯 JS，已由 lib/msedge-tts.cjs 的 getVoices 实测）。
  */
 const url = new URL(process.argv[2] ?? '')
@@ -34,18 +34,14 @@ const hasSound = (wav) => {
   return wav.length > 2000
 }
 
-const st = await setEngine('vits')
+const st = await setEngine('kokoro')
 if (st === 409 || st === 404) {
   console.log(`  - 宿主设置由 dsh 官方存储管理（POST /settings → ${st}），无法在冒烟中切换引擎，跳过`)
   process.exit(0)
 }
-if (st !== 200) { bad(`切换到 vits 失败（HTTP ${st}）`); process.exit(1) }
+if (st !== 200) { bad(`切换到 kokoro 失败（HTTP ${st}）`); process.exit(1) }
 
-let r = await preview('suyingxue')
-r.status === 200 && hasSound(r.buf) ? ok(`vits(WASM) 合成有声音（${r.buf.length} 字节）`) : bad(`vits 合成失败（HTTP ${r.status}）`)
-
-await setEngine('kokoro')
-r = await preview('62')
+const r = await preview('62')
 if (r.status === 200 && hasSound(r.buf)) ok(`kokoro(原生 addon${electron ? '，经真 Node 子进程' : ''}) 合成有声音（${r.buf.length} 字节）`)
 else if (electron && r.status === 502) {
   // 无真 Node：除 502 外，设置面板读的状态里必须带稳定错误码 kokoro_needs_node（客户端据此显示本地化的可操作提示）

@@ -24,6 +24,7 @@
  */
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
+import { stubQwenAsr } from './helpers/qwen-asr.mjs'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -139,15 +140,13 @@ await t('两个路由都在 denyNonLoopback 之后紧跟 denyCrossOrigin', () =>
   }
 })
 
-console.log('M13 /models/clean 删两个 kokoro 精度目录')
-await t('kokoro 清理覆盖 int8 + fp32', () => {
-  const i = indexSrc.indexOf('path: `${base}/models/clean`')
-  const end = indexSrc.indexOf('ctx.effect(() =>', i + 10)
-  const body = indexSrc.slice(i, end)
-  assert.ok(body.includes("kokoroModelDir('int8')") && body.includes("kokoroModelDir('fp32')"), '未覆盖两个精度目录')
-  // 去掉注释后再判：实现里不得再出现「只按当前精度取目录」（反引号内的说明文字不算）。
-  const code = body.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
-  assert.ok(!/kokoroModelDir\(vset\.kokoroModel\)/.test(code), '仍只删当前精度（另一精度旧模型永久占盘）')
+console.log('本地模型清理')
+await t('仅删除 Kokoro FP32 的插件缓存', () => {
+  const start = indexSrc.indexOf('path: `${base}/models/clean`')
+  const body = indexSrc.slice(start, indexSrc.indexOf('ctx.effect(() =>', start + 10))
+  assert.ok(body.includes("const engine = 'kokoro'"))
+  assert.ok(body.includes('rm(join(config.cacheDir, KOKORO_MODEL_DIR_FP32)'))
+  assert.ok(!body.includes('int8'))
 })
 
 console.log('M3 /models/retry 补 .catch')
@@ -155,7 +154,7 @@ await t('retryModel 链带 .catch（对齐 download/clean）', () => {
   const i = indexSrc.indexOf('path: `${base}/models/retry`')
   const end = indexSrc.indexOf('ctx.effect(() =>', i + 10)
   const body = indexSrc.slice(i, end)
-  assert.ok(/void asr\s*\.retryModel\(kind\)/.test(body), 'retryModel 调用形态被改坏')
+  assert.ok(/void asr\s*\.retryModel\(kind,\s*qwenModel\)/.test(body), 'retryModel 应透传待准备的 Qwen 型号')
   assert.ok(/\.catch\(\(e\) =>/.test(body), 'retryModel 缺 .catch——异常逃逸成未处理 rejection，HTTP 永不响应')
 })
 
@@ -202,7 +201,7 @@ await t('clearTurnState 同时清 turnStates 与 turnGen，退出和被抢占都
 console.log('R2：sweep 孤立 sid 扫描必须排除 finalizing 在途定稿（快速契约锁）')
 await t('两个扫描循环的 continue 条件都含 finalizing.has(sid)', () => {
   const asrSrc = src('asr-host.ts')
-  // M1 引入的回归：只判 segments.has(sid) 会在 senseP 窗口内误删 resetGen → 代际可复用
+  // M1 引入的回归：只判 segments.has(sid) 会在 二次识别 窗口内误删 resetGen → 代际可复用
   // → 陈旧定稿文本写入新会话缓存（Important）。行为级实证两条（文末，耗时长）：
   //   loop2（resetGen 扫描）= R2 毒链用例；loop1（finalized 扫描）= R3 两段式用例。
   // 本快速锁不依赖时序，但单独不足以定位到具体循环——变异实证：只废 loop1 守卫时
@@ -223,16 +222,16 @@ await t('两个扫描循环的 continue 条件都含 finalizing.has(sid)', () =>
 // R2 验真轮：M1 sweep 孤立 sid 扫描漏判 finalizing 在途定稿（Important 回归）
 //
 // 毒链（实测复现，非推理）：
-//   进模式 reset(gen=1) → 首句 final 在途（senseP 挂起，段已同步摘除）→
+//   进模式 reset(gen=1) → 首句 final 在途（二次识别 挂起，段已同步摘除）→
 //   30s sweep 只判 segments.has(sid)=false → resetGen.delete(sid) →
 //   barge-in reset() 令 gen 回到 1（计数器被复用）→ 旧定稿 .then 的代际守卫
 //   1===1 通过 → 陈旧文本写入新会话 epoch 0 缓存 → 下一句 final 缓存命中返回旧文本
 //   （autoSend 默认开，错文本可能直接发出）。
 // 修法判定：sweep 两个扫描循环都必须同时排除 finalizing.has(sid)——finalize 入口
-// 摘段与 finalizing 登记是同一同步块，故 senseP 窗口内 segments 恒无该 sid 而
+// 摘段与 finalizing 登记是同一同步块，故 二次识别 窗口内 segments 恒无该 sid 而
 // finalizing 恒有，是精确的在途信号。
 //
-// 本用例为行为级实证：真编译 asr-host.ts，桩掉 sherpa-onnx / models / sense-worker
+// 本用例为行为级实证：真编译 asr-host.ts，桩掉 sherpa-onnx / models / Qwen ASR
 // （decode 可控挂起），按真实 30s sweep 间隔走完整毒链。耗时 ~32s（sweep 间隔
 // 30s 无法压缩），是为 Important 回归付的必要成本。
 // ---------------------------------------------------------------------------
@@ -240,26 +239,11 @@ console.log('R2：sweep 不得在定稿在途时回收 resetGen（代际复用�
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-// 固定目录（不删除）：asr-host.ts 里 new Worker('./sense-worker.mjs') 的路径由 bundle 的
-// import.meta.url 推导，worker 线程可能晚于测试结束才排空/报错——若目录被 rmSync 掉，
-// 该线程会抛 MODULE_NOT_FOUND 污染测试输出。占位文件仅数 KB，留在 tmpdir 由 OS 回收。
 const sweepTmp = join(tmpdir(), 'dsh-vm-sweep-fix')
 mkdirSync(sweepTmp, { recursive: true })
-// sherpa-onnx 桩：recognizer 的 getResult 恒返回空串，使定稿文本完全由 sense 桩决定
-// （zipformer 分支空 → 回落 sense 文本，便于区分「陈旧」与「新鲜」）。
 writeFileSync(
   join(sweepTmp, 'sherpa-stub.mjs'),
   `
-export function createOnlineRecognizer() {
-  return {
-    createStream: () => ({ acceptWaveform: () => {}, clear: () => {}, free: () => {} }),
-    isReady: () => false,
-    decode: () => {},
-    getResult: () => ({ text: '' }),
-    free: () => {},
-    config: { featConfig: { sampleRate: 16000 } },
-  }
-}
 export function createVad() {
   return {
     acceptWaveform: () => {}, isDetected: () => false, isEmpty: () => true,
@@ -267,7 +251,7 @@ export function createVad() {
     clear: () => {}, free: () => {},
   }
 }
-export default { createOnlineRecognizer, createVad }
+export default { createVad }
 `,
 )
 // models 桩：ensureModelFile/ensureModelTree 恒 true（跳过 SHA256 与下载）
@@ -280,52 +264,6 @@ export async function ensureModelFile() { return true }
 export async function ensureModelTree() { return true }
 `,
 )
-// sense-worker 桩：decode 可控——默认 0 号挂起等放行（旧毒链用例依赖），其余经
-// __senseHang(idx) 显式挂起（R3 两段式 loop1 用例用）；未挂起的调用立即返回
-// textFor(idx)（0→STALE-TEXT，其余→FRESH-TEXT）。这样「缓存命中」与「重新定稿」
-// 在返回值上可区分。terminate 真终止 worker 线程并暴露可 await 的完成句柄，
-// 让测试收尾确定性等待（不靠魔法 sleep）。
-const senseStub = join(sweepTmp, 'sense-stub.mjs')
-writeFileSync(
-  senseStub,
-  `
-const releases = []
-const hang = new Set([0])
-let calls = 0
-let realWorker = null
-let terminateDone = Promise.resolve()
-const textFor = (idx) => (idx === 0 ? 'STALE-TEXT' : 'FRESH-TEXT')
-globalThis.__senseCalls = () => calls
-globalThis.__senseHang = (idx) => hang.add(idx)
-globalThis.__senseRelease = (idx, text) => releases[idx]?.(text)
-globalThis.__senseReleaseFirst = (text) => releases[0]?.(text)
-globalThis.__senseAwaitTerminate = () => terminateDone
-export function createSenseWorkerClient(w) {
-  realWorker = w
-  return {
-    request: async (op) => {
-      if (op === 'create') return true
-      const idx = calls++
-      if (hang.has(idx)) return new Promise((resolve) => { releases[idx] = resolve })
-      return textFor(idx)
-    },
-    onDeath: () => {},
-    terminate: async () => {
-      // asr-host 的 dispose 只 fire-and-forget 调 terminate，故此处自行串行化并
-      // 对外暴露句柄；真终止底层 worker 线程，避免测试进程被悬挂线程拖住不退出。
-      terminateDone = (async () => {
-        try { await realWorker?.terminate() } catch { /* 已退出则忽略 */ }
-      })()
-      await terminateDone
-    },
-  }
-}
-`,
-)
-// asr-host.ts 里 new Worker(workerPath) 需要真实存在的文件；空模块的 worker 线程
-// 事件循环随即排空、自然退出，不会悬挂拖住测试进程。
-writeFileSync(join(sweepTmp, 'sense-worker.mjs'), '// 桩占位：本测试的 sense 客户端由 sense-stub.mjs 提供\n')
-
 const sweepBundle = join(sweepTmp, 'asr-host.bundle.mjs')
 await build({
   entryPoints: [join(here, '..', 'src', 'asr-host.ts')],
@@ -336,11 +274,23 @@ await build({
   alias: { 'sherpa-onnx': join(sweepTmp, 'sherpa-stub.mjs') },
   plugins: [
     { name: 'stub-models', setup(b) { b.onResolve({ filter: /\.\.?\/models\.ts$/ }, () => ({ path: join(sweepTmp, 'models-stub.mjs') })) } },
-    { name: 'stub-sense', setup(b) { b.onResolve({ filter: /\.\.?\/sense-worker\.ts$/ }, () => ({ path: senseStub })) } },
+    stubQwenAsr,
   ],
   logLevel: 'silent',
 })
 const { createAsrRuntime } = await import(pathToFileURL(sweepBundle).href)
+
+const pendingPasses = new Map()
+const hangingPasses = new Set([0])
+let secondPasses = 0
+globalThis.qwenTest = {
+  retranscribe() {
+    const call = secondPasses++
+    if (hangingPasses.has(call)) return new Promise((resolve) => pendingPasses.set(call, resolve))
+    return 'FRESH-TEXT'
+  },
+}
+const releasePass = (call, text) => pendingPasses.get(call)(text)
 
 await t('定稿在途时 sweep 不回收 resetGen：barge-in 后旧定稿不得写入新会话缓存', async () => {
   const SID = 's-sweep'
@@ -348,9 +298,8 @@ await t('定稿在途时 sweep 不回收 resetGen：barge-in 后旧定稿不得�
   const rt = createAsrRuntime({
     cacheDir: sweepTmp,
     modelHost: () => 'huggingface.co',
-    senseVoice: () => true, // 开：走 senseP 竞速路径（本用例的关键窗口）
+    retranscribe: () => true,
     silenceMs: () => 1500,
-    senseITN: () => true,
     allowCustomHost: false,
     broadcast: () => {},
     bargeInMode: () => 'auto',
@@ -358,19 +307,19 @@ await t('定稿在途时 sweep 不回收 resetGen：barge-in 后旧定稿不得�
   try {
     // T≈0：进模式 → reset 令 gen=1（毒链起点：必须先有代际，删除才会造成「复用」）
     rt.reset(SID)
-    // 等到 sweep 间隔（30s）临近再发起定稿，使 sweep 必然落在 senseP 窗口内。
+    // 等到 sweep 间隔（30s）临近再发起定稿，使 sweep 必然落在 二次识别 窗口内。
     await sleep(29000)
     // T≈29s：首句 final —— 段被同步摘除（segments 无 sid），finalizing 登记，
-    // senseP 挂在桩的 decode 上（≤20s 超时前由本测试放行）。
+    // 二次识别 挂在桩的 decode 上（≤20s 超时前由本测试放行）。
     const first = rt.feed(SID, samples, true, 0, 0, true)
-    await sleep(400) // 等 finalizing 登记完成（feed 内有 await getRecognizer）
+    await sleep(400) // 等 finalizing 登记完成（feed 内有 await worker.prepare）
     // T≈30s：sweep 触发。有 bug 时 resetGen[sid] 被删；修复后 finalizing.has(sid) 拦下。
     await sleep(2200)
     // barge-in：reset() 再递增代际。有 bug 时计数器已删 → gen 回到 1（复用）；
     // 修复后 gen=2，旧定稿的守卫 2!==1 必然拦下写回。
     rt.reset(SID)
     // 放行在途定稿（陈旧文本）。修复后其 .then 因代际不匹配放弃写缓存。
-    globalThis.__senseReleaseFirst('STALE-TEXT')
+    releasePass(0, 'STALE-TEXT')
     await first
     await sleep(100)
     // 下一句 final（新会话 epoch 0）：缓存命中=旧文本被投毒；未命中=重新定稿得新文本。
@@ -380,19 +329,9 @@ await t('定稿在途时 sweep 不回收 resetGen：barge-in 后旧定稿不得�
       'FRESH-TEXT',
       '毒链复现：sweep 在定稿在途时回收了 resetGen → 代际复用 → 陈旧文本写入新会话缓存（autoSend 默认开会直接发出错文本）',
     )
-    assert.equal(globalThis.__senseCalls(), 2, '第二次 final 应重新定稿（缓存未被陈旧文本污染）')
+    assert.equal(secondPasses, 2, '第二次 final 应重新定稿（缓存未被陈旧文本污染）')
   } finally {
-    // 生命周期依赖（R2 验真轮崩溃根因，勿改回「随手 rmSync 临时目录」）：
-    //  1) rt.dispose() 必须调用——它清 sweep 的 setInterval(30s)，否则测试进程被
-    //     该 timer 拖住永不退出；
-    //  2) dispose 内部只 fire-and-forget 调 senseWorker.terminate()，故此处再
-    //     await 桩暴露的句柄，确定性等 worker 线程终止（不靠魔法 sleep）；
-    //  3) sweepTmp 用**固定目录且不删除**——asr-host.ts 的 new Worker('./sense-worker.mjs')
-    //     路径由 bundle 的 import.meta.url 推导，worker 线程可能在测试结束后才排空/
-    //     加载入口模块；若目录被 rmSync 掉，该线程抛 MODULE_NOT_FOUND 污染输出
-    //     （两个 teammate 实测复现）。占位文件仅数 KB，留 tmpdir 由 OS 回收。
     rt.dispose()
-    await globalThis.__senseAwaitTerminate()
   }
 })
 
@@ -404,11 +343,11 @@ await t('定稿在途时 sweep 不回收 resetGen：barge-in 后旧定稿不得�
 //
 // 两段式（关键：全程不插 reset——reset 会清 finalized，缓存存活本身即是判据）：
 //   阶段 1：epoch0 定稿成功 → finalized[SID][0]='FIRST-OK'（loop1 的扫描对象）；
-//   阶段 2：等到 30s sweep 临近 → epoch1 定稿在途（senseP 挂起、段已摘除）→
+//   阶段 2：等到 30s sweep 临近 → epoch1 定稿在途（二次识别 挂起、段已摘除）→
 //           sweep 落入窗口：loop1 见 finalized 非空 + finalizing 在途；
 //           修复 → continue（缓存与代际都存活）；bug → 删 finalized+resetGen；
 //   阶段 3：第三句 final（epoch0）→ 修复：命中阶段 1 缓存原样返回（不重新定稿）；
-//           bug：缓存被删 → 重新定稿得 FRESH-TEXT（且 sense 调用数 +1）。
+//           bug：缓存被删 → 重新定稿得 FRESH-TEXT（且 二次识别调用数 +1）。
 // 耗时 ~31s（sweep 间隔 30s 无法压缩）。
 // ---------------------------------------------------------------------------
 console.log('R3：sweep loop1（finalized 扫描）不得在定稿在途时删缓存')
@@ -416,13 +355,12 @@ console.log('R3：sweep loop1（finalized 扫描）不得在定稿在途时删�
 await t('sweep loop1 finalizing 守卫：定稿缓存存在时在途定稿不回收（缓存存活+不重定稿）', async () => {
   const SID = 's-sweep-loop1'
   const samples = new Float32Array(1600).fill(0.1)
-  const base = globalThis.__senseCalls()
+  const base = secondPasses
   const rt = createAsrRuntime({
     cacheDir: sweepTmp,
     modelHost: () => 'huggingface.co',
-    senseVoice: () => true,
+    retranscribe: () => true,
     silenceMs: () => 1500,
-    senseITN: () => true,
     allowCustomHost: false,
     broadcast: () => {},
     bargeInMode: () => 'auto',
@@ -430,30 +368,30 @@ await t('sweep loop1 finalizing 守卫：定稿缓存存在时在途定稿不回
   try {
     rt.reset(SID) // gen=1
     // ── 阶段 1：epoch0 定稿成功 → 产生 finalized 缓存
-    const i1 = globalThis.__senseCalls()
-    globalThis.__senseHang(i1)
+    const i1 = secondPasses
+    hangingPasses.add(i1)
     const first = rt.feed(SID, samples, true, 0, 0, true)
     await sleep(300)
-    globalThis.__senseRelease(i1, 'FIRST-OK')
+    releasePass(i1, 'FIRST-OK')
     await first
     await sleep(100)
-    // ── 阶段 2：逼近 30s sweep 间隔 → epoch1 定稿在途（senseP 挂起制造窗口）
+    // ── 阶段 2：逼近 30s sweep 间隔 → epoch1 定稿在途（二次识别 挂起制造窗口）
     // 注意 feed 实参顺序是 (sessionId, samples, final, offset, epoch, manualPressed)：
     // 阶段 2 必须用**不同 epoch**（1），否则会命中阶段 1 的 epoch0 缓存而直接返回，
     // 根本不会产生在途定稿——那样 sweep 见 finalizing 无该 sid 而删缓存是**正确**行为，
-    // 用例会假红（实测阶段 2 返回 'FIRST-OK'、senseCalls 不增即此因）。
+    // 用例会假红（实测阶段 2 返回 'FIRST-OK'、secondPasses 不增即此因）。
     await sleep(29200)
-    const i2 = globalThis.__senseCalls()
-    globalThis.__senseHang(i2)
+    const i2 = secondPasses
+    hangingPasses.add(i2)
     const second = rt.feed(SID, samples, true, 0, 1, true)
-    await sleep(400) // 等 finalizing 登记完成（feed 内有 await getRecognizer）
+    await sleep(400) // 等 finalizing 登记完成（feed 内有 await worker.prepare）
     // T≈30s：sweep 触发。loop1 见 finalized.has(SID)（阶段 1 产出）+ finalizing.has(SID)
     //   → 修复 continue；bug（守卫废）删 finalized+resetGen。
     await sleep(2200)
     // 放行在途定稿（无 reset → 代际不变，写回守卫 1===1 两条路径都放行；
     // 差别只在缓存是否被 sweep 删过：bug 路径 finalized 被删后由写回重建为 {1:…}，
     // 阶段 1 的 epoch0 条目已丢失）。
-    globalThis.__senseRelease(i2, 'STALE-TEXT-1')
+    releasePass(i2, 'STALE-TEXT-1')
     await second
     await sleep(100)
     // ── 阶段 3：第三句 final（epoch0）：修复命中阶段 1 缓存；bug 缓存缺席重新定稿
@@ -463,17 +401,16 @@ await t('sweep loop1 finalizing 守卫：定稿缓存存在时在途定稿不回
       'FIRST-OK',
       'loop1 守卫失效：sweep 在定稿在途时删了 finalized 缓存——客户端重试同 epoch final 将丢缓存重定稿（loop1 行为级零锁）',
     )
-    assert.equal(globalThis.__senseCalls(), base + 2, '第三句应命中阶段 1 缓存（未重新定稿）')
+    assert.equal(secondPasses, base + 2, '第三句应命中阶段 1 缓存（未重新定稿）')
   } finally {
     // 生命周期依赖同上方毒链用例（勿改回随手 rmSync）：dispose 清 sweep timer +
     // 确定性等 worker 终止；sweepTmp 固定目录不删除（worker 入口模块延迟加载）。
     rt.dispose()
-    await globalThis.__senseAwaitTerminate()
   }
 })
 
 // ---------------------------------------------------------------------------
-// R2 验真轮：listEdgeVoices 的超时 timer 成功后必须 clear（与 asr-host senseP 的
+// R2 验真轮：listEdgeVoices 的超时 timer 成功后必须 clear（与 asr-host 二次识别 的
 // M2 同一反模式）。早年只 unref——race 落定后 timer 仍走完，/voices 每次调用留一个
 // 30s 悬挂 timer；设置面板反复拉取音色即累积。unref 至少保证不拖住进程退出，故
 // 「只 unref 不 clear」这一中间态在外部不可观测（getActiveResourcesInfo 不报 unref'd
@@ -522,261 +459,12 @@ await t('listEdgeVoices 返回后无新增悬挂 Timeout（30s 超时 timer 已 
 })
 
 // ---------------------------------------------------------------------------
-// M7①（Issue #15 R11）：dispose 后禁止 SenseVoice worker 懒重建。
-// 泄漏链：dispose() 只 terminate **当时已存在**的 worker；而在途的 getSenseWorker
-// 初始化（async IIFE，含 await ensureSenseModel + await client.request('create')）
-// 完成后仍执行 `senseWorker = client`——把一个 dispose 完全不知道的 Worker 赋值回来。
-// 后果：该 Worker 线程永不 terminate（热重载每代泄漏一个常驻线程 + WASM 模型内存），
-// 且 senseWorkerSyncing 残留指向它的已解析 promise，后续 getSenseWorker 直接返回陈旧值。
-// 本用例走查该时序：init 在途 → dispose → 放行 create（完成回调在 dispose 之后到达）。
-// ---------------------------------------------------------------------------
-console.log('R11：dispose 后 SenseVoice worker 不得懒重建（在途初始化完成回调）')
-
-const m7aTmp = join(tmpdir(), 'dsh-vm-m7a-fix')
-mkdirSync(m7aTmp, { recursive: true })
-writeFileSync(
-  join(m7aTmp, 'sherpa-stub.mjs'),
-  `
-export function createOnlineRecognizer() {
-  return {
-    createStream: () => ({ acceptWaveform: () => {}, clear: () => {}, free: () => {} }),
-    isReady: () => false, decode: () => {}, getResult: () => ({ text: '' }), free: () => {},
-    config: { featConfig: { sampleRate: 16000 } },
-  }
-}
-export function createVad() {
-  return {
-    acceptWaveform: () => {}, isDetected: () => false, isEmpty: () => true,
-    front: () => ({ samples: new Float32Array(0), start: 0 }), pop: () => {},
-    clear: () => {}, free: () => {},
-  }
-}
-export default { createOnlineRecognizer, createVad }
-`,
-)
-writeFileSync(
-  join(m7aTmp, 'models-stub.mjs'),
-  `
-export const HOST_PRIMARY = 'https://huggingface.co'
-export function validateModelHost(h, _a) { return h || HOST_PRIMARY }
-export async function ensureModelFile() { return true }
-export async function ensureModelTree() { return true }
-`,
-)
-// sense 桩：request('create') 可控挂起（制造「初始化在途」窗口）；记录 client 创建数
-// 与真实 worker 的 terminate 数——terminate 数是泄漏的直接可观测量。
-writeFileSync(
-  join(m7aTmp, 'sense-stub.mjs'),
-  `
-let createRelease = null
-let clients = 0
-let terminated = 0
-globalThis.__m7a = {
-  clients: () => clients,
-  terminated: () => terminated,
-  releaseCreate: () => createRelease?.(true),
-}
-export function createSenseWorkerClient(w) {
-  clients++
-  return {
-    request: async (op) => {
-      if (op === 'create') return new Promise((res) => { createRelease = res })
-      return 'X'
-    },
-    onDeath: () => {},
-    terminate: async () => { terminated++; try { await w.terminate() } catch { /* 已退出则忽略 */ } },
-  }
-}
-`,
-)
-writeFileSync(join(m7aTmp, 'sense-worker.mjs'), '// 桩占位\n')
-
-const m7aBundle = join(m7aTmp, 'asr-host.bundle.mjs')
-await build({
-  entryPoints: [join(here, '..', 'src', 'asr-host.ts')],
-  outfile: m7aBundle,
-  bundle: true,
-  format: 'esm',
-  platform: 'node',
-  alias: { 'sherpa-onnx': join(m7aTmp, 'sherpa-stub.mjs') },
-  plugins: [
-    { name: 'stub-models', setup(b) { b.onResolve({ filter: /\.\.?\/models\.ts$/ }, () => ({ path: join(m7aTmp, 'models-stub.mjs') })) } },
-    { name: 'stub-sense', setup(b) { b.onResolve({ filter: /\.\.?\/sense-worker\.ts$/ }, () => ({ path: join(m7aTmp, 'sense-stub.mjs') })) } },
-  ],
-  logLevel: 'silent',
-})
-const { createAsrRuntime: createAsrRuntimeM7a } = await import(pathToFileURL(m7aBundle).href)
-
-await t('M7①：在途初始化完成于 dispose 之后 → worker 被 terminate 而非赋值回 senseWorker', async () => {
-  const rt = createAsrRuntimeM7a({
-    cacheDir: m7aTmp,
+await t("Minor-3：warmupAsr 返回后无新增悬挂 ref'd Timeout（5s race timer 已 clear）", async () => {
+  const rt = createAsrRuntime({
+    cacheDir: sweepTmp,
     modelHost: () => 'huggingface.co',
-    senseVoice: () => true, // 开：走 getSenseWorker 初始化路径
+    retranscribe: () => true,
     silenceMs: () => 1500,
-    senseITN: () => true,
-    allowCustomHost: false,
-    broadcast: () => {},
-    bargeInMode: () => 'auto',
-  })
-  try {
-    rt.reset('s-m7a')
-    // 发起 final → 定稿链路上的 senseTranscribe 触发 getSenseWorker 初始化，
-    // request('create') 挂起 → 进入「初始化在途」窗口。
-    const p = rt.feed('s-m7a', new Float32Array(1600).fill(0.1), true, 0, 0, true)
-    await sleep(400)
-    assert.equal(globalThis.__m7a.clients(), 1, '前置条件：应已创建 1 个 sense client')
-    assert.equal(globalThis.__m7a.terminated(), 0, '前置条件：尚未 terminate')
-    // dispose 在在途初始化期间到达。
-    rt.dispose()
-    // 放行 create：初始化完成回调在 dispose 之后才到达（本用例的核心时序）。
-    globalThis.__m7a.releaseCreate()
-    await p.catch(() => {})
-    await sleep(300)
-    assert.equal(
-      globalThis.__m7a.terminated(),
-      1,
-      '在途初始化产出的 worker 未被 terminate——dispose 后它被赋值回 senseWorker，线程泄漏（热重载每代泄漏一个常驻线程 + WASM 模型内存）',
-    )
-  } finally {
-    // 该 runtime 已 dispose；无其它需清理的 timer（sweep interval 已在 dispose 内清）。
-  }
-})
-
-// R12 验真轮补锁（Minor-4）：验真代理变异实测——去掉 IIFE 入口判序（asr-host.ts:419-420）
-// 全套件 51 文件全绿（入口判序零锁），只有去掉 create 后判序（:446-451）才红（即上方
-// 用例）。以下两条路径各自独立覆盖入口判序，共享本文件的 sense 桩计数器（clients/
-// terminated 为模块级，故一律用增量口径 c0/t0）。
-await t('M7①路径①（入口判序）：dispose 先于初始化启动 → 根本不起初始化（clients 不增）', async () => {
-  const c0 = globalThis.__m7a.clients()
-  const t0 = globalThis.__m7a.terminated()
-  const rt = createAsrRuntimeM7a({
-    cacheDir: m7aTmp,
-    modelHost: () => 'huggingface.co',
-    senseVoice: () => true,
-    silenceMs: () => 1500,
-    senseITN: () => true,
-    allowCustomHost: false,
-    broadcast: () => {},
-    bargeInMode: () => 'auto',
-  })
-  try {
-    rt.reset('s-m7a-entry')
-    rt.dispose() // dispose 先于任何初始化到达
-    // 非 final feed：prewarm 路径（fire-and-forget）触发 getSenseWorker——IIFE 入口
-    // 判序（senseDisposed）应在 ensureSenseModel/Worker/create 之前拦住。
-    await rt.feed('s-m7a-entry', new Float32Array(1600).fill(0.1), false, 0, 0, true).catch(() => {})
-    await sleep(400) // 无入口判序时 IIFE 足以走到 createSenseWorkerClient
-    assert.equal(
-      globalThis.__m7a.clients(),
-      c0,
-      '入口判序失效：dispose 后仍走完 ensure+Worker+create（clients 增）——白跑一套初始化且 worker 线程泄漏',
-    )
-    assert.equal(globalThis.__m7a.terminated(), t0, '入口判序生效时根本不该建 client（无 terminate 增量）')
-  } finally {
-    // runtime 已 dispose；IIFE 若被入口判序拦下则无悬挂（finally 内 syncing 已清）。
-  }
-})
-
-await t('M7①路径②（入口判序）：dispose 后再次 getSenseWorker 不得新建 client（clients 不增）', async () => {
-  const c0 = globalThis.__m7a.clients()
-  const rt = createAsrRuntimeM7a({
-    cacheDir: m7aTmp,
-    modelHost: () => 'huggingface.co',
-    senseVoice: () => true,
-    silenceMs: () => 1500,
-    senseITN: () => true,
-    allowCustomHost: false,
-    broadcast: () => {},
-    bargeInMode: () => 'auto',
-  })
-  try {
-    rt.reset('s-m7a-again')
-    // 第一次：正常初始化（放行 create → client 落地为 senseWorker）
-    await rt.feed('s-m7a-again', new Float32Array(1600).fill(0.1), false, 0, 0, true).catch(() => {})
-    await sleep(400)
-    assert.equal(globalThis.__m7a.clients(), c0 + 1, '前置条件：第一次应建成 1 个 sense client')
-    globalThis.__m7a.releaseCreate()
-    await sleep(300) // 等 IIFE 完成（senseWorker = client）
-    rt.dispose() // terminate 旧 client；senseWorkerSyncing 清空
-    // dispose 后再触发一次 getSenseWorker：syncing 已清 → 会起**新** IIFE，唯有入口
-    // 判序（senseDisposed）拦得住。
-    await rt.feed('s-m7a-again', new Float32Array(1600).fill(0.1), false, 0, 0, true).catch(() => {})
-    await sleep(400)
-    assert.equal(
-      globalThis.__m7a.clients(),
-      c0 + 1,
-      '入口判序失效：dispose 后再次 getSenseWorker 新建了 client——新 worker 线程泄漏（syncing 已清，无陈旧 promise 兜底）',
-    )
-  } finally {
-    // runtime 已 dispose。
-  }
-})
-
-// ---------------------------------------------------------------------------
-// Minor-3（Issue #15 R12）：warmupSense 的 5s race timer——同型反模式第三处
-// （前两处：senseP :620-629 持句柄+finally clear、listEdgeVoices :177-185）。
-// 早年该 timer 为 ref'd 且无句柄：每次 /toggle on（index.ts await asr.warmupSense()）
-// 都留一个 ≤5s 的悬挂 ref'd timer，关停窗口内拖住 host 自然退出。
-// 按 OQ-3 裁定不取 unref（与另两处一致）。用独立 bundle/stub：create 立即成功，
-// 使 race 由 getSenseWorker 胜出——只有这样 5s timer 才会被剩下，才能观测到未 clear。
-// ---------------------------------------------------------------------------
-console.log('R11：warmupSense 的 5s race timer 落定即 clear')
-
-const m3Tmp = join(tmpdir(), 'dsh-vm-m3-fix')
-mkdirSync(m3Tmp, { recursive: true })
-writeFileSync(join(m3Tmp, 'sherpa-stub.mjs'), `
-export function createOnlineRecognizer() {
-  return {
-    createStream: () => ({ acceptWaveform: () => {}, clear: () => {}, free: () => {} }),
-    isReady: () => false, decode: () => {}, getResult: () => ({ text: '' }), free: () => {},
-    config: { featConfig: { sampleRate: 16000 } },
-  }
-}
-export function createVad() {
-  return {
-    acceptWaveform: () => {}, isDetected: () => false, isEmpty: () => true,
-    front: () => ({ samples: new Float32Array(0), start: 0 }), pop: () => {},
-    clear: () => {}, free: () => {},
-  }
-}
-export default { createOnlineRecognizer, createVad }
-`)
-writeFileSync(join(m3Tmp, 'models-stub.mjs'), `
-export const HOST_PRIMARY = 'https://huggingface.co'
-export function validateModelHost(h, _a) { return h || HOST_PRIMARY }
-export async function ensureModelFile() { return true }
-export async function ensureModelTree() { return true }
-`)
-// create 立即成功：race 由 getSenseWorker 胜出，5s timer 被剩下（未 clear 即可观测）。
-writeFileSync(join(m3Tmp, 'sense-stub.mjs'), `
-export function createSenseWorkerClient() {
-  return { request: async () => true, onDeath: () => {}, terminate: async () => {} }
-}
-`)
-writeFileSync(join(m3Tmp, 'sense-worker.mjs'), '// 桩占位\n')
-const m3Bundle = join(m3Tmp, 'asr-host.bundle.mjs')
-await build({
-  entryPoints: [join(here, '..', 'src', 'asr-host.ts')],
-  outfile: m3Bundle,
-  bundle: true,
-  format: 'esm',
-  platform: 'node',
-  alias: { 'sherpa-onnx': join(m3Tmp, 'sherpa-stub.mjs') },
-  plugins: [
-    { name: 'stub-models', setup(b) { b.onResolve({ filter: /\.\.?\/models\.ts$/ }, () => ({ path: join(m3Tmp, 'models-stub.mjs') })) } },
-    { name: 'stub-sense', setup(b) { b.onResolve({ filter: /\.\.?\/sense-worker\.ts$/ }, () => ({ path: join(m3Tmp, 'sense-stub.mjs') })) } },
-  ],
-  logLevel: 'silent',
-})
-const { createAsrRuntime: createAsrRuntimeM3 } = await import(pathToFileURL(m3Bundle).href)
-
-await t("Minor-3：warmupSense 返回后无新增悬挂 ref'd Timeout（5s race timer 已 clear）", async () => {
-  const rt = createAsrRuntimeM3({
-    cacheDir: m3Tmp,
-    modelHost: () => 'huggingface.co',
-    senseVoice: () => true,
-    silenceMs: () => 1500,
-    senseITN: () => true,
     allowCustomHost: false,
     broadcast: () => {},
     bargeInMode: () => 'auto',
@@ -784,7 +472,7 @@ await t("Minor-3：warmupSense 返回后无新增悬挂 ref'd Timeout（5s race 
   try {
     // 增量断言：runtime 自带 sweep interval（1 个 ref'd Timeout），只看「不增加」。
     const before = process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length
-    await rt.warmupSense()
+    await rt.warmupAsr('qwen3-asr')
     await sleep(80) // 让 microtask/IO 排空后再采样
     const after = process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length
     assert.equal(

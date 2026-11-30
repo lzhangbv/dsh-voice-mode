@@ -86,9 +86,8 @@ export async function ensureModelTree() { return true }
       logLevel: 'silent',
     })
     globalThis.__agEnsure = 0
-    const { createSherpaVitsEngine } = await import(pathToFileURL(localOut).href)
-    const eng = createSherpaVitsEngine({
-      kind: 'vits',
+    const { createSherpaKokoroEngine } = await import(pathToFileURL(localOut).href)
+    const eng = createSherpaKokoroEngine({
       cacheDir: tmp,
       modelHost: () => '',
       allowCustomHost: false,

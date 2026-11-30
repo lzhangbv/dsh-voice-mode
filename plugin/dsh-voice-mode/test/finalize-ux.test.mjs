@@ -1,11 +1,11 @@
 /**
- * Issue #15 批 4a：定稿链路口径与 UX 单测（超时对齐 + 快速/准确模式文案 + 定稿耗时）。
+ * Issue #15 批 4a：定稿链路口径与 UX 单测（超时对齐 + 二次识别开关文案 + 定稿耗时）。
  * 运行：node test/finalize-ux.test.mjs（npm test 串联）。
  *
  * 覆盖（源码锁+词典闭合，本仓 client.tsx 无组件挂载设施的既定模式）：
- *  1) asr.ts 三处 final fetch 超时 25s（对齐 host SenseVoice race 上限 20s——原 10s
+ *  1) asr.ts 三处 final fetch 超时 25s（对齐 host Qwen ASR 定稿 上限 20s——原 10s
  *     必触发一次空转重试，asr-host.ts:591-594）；
- *  2) strings.ts descSenseVoice 快速/准确模式语义化 + recognizingSec 双语占位键；
+ *  2) strings.ts descQwen 二次识别语义 + recognizingSec 双语占位键；
  *  3) client.tsx VoiceStatusBar 的 transcribingSec wiring（>=2s 才显示耗时）；
  *  4) R1 I-3：correctText 输出护栏（超长回退 + 前言回退，行为测试——llm-correct.test.mjs
  *     归 host/test teammate 维护，本文件先行落地两态锁，PM 可令其合并）。
@@ -40,11 +40,9 @@ await t('asr.ts：三处 final fetch 超时为 25s（对齐 host 20s race；无�
   assert.ok((asrSrc.match(/AbortSignal\.timeout\(5000\)/g) ?? []).length >= 2, 'detect/reset 的 5000 被误改')
 })
 
-await t('strings：descSenseVoice 语义化为快速/准确模式（双语）', () => {
-  assert.ok(stringsSrc.includes('快速模式'), 'zh 缺快速模式语义')
-  assert.ok(stringsSrc.includes('准确模式'), 'zh 缺准确模式语义')
-  assert.ok(stringsSrc.includes('fast mode'), 'en 缺 fast mode 语义')
-  assert.ok(stringsSrc.includes('accurate mode'), 'en 缺 accurate mode 语义')
+await t('strings：Qwen 二次识别默认关闭（双语）', () => {
+  assert.match(stringsSrc, /descRetranscribe: '默认关闭。打开后，当前 Qwen3-ASR 会在句末重新识别整段音频/)
+  assert.match(stringsSrc, /descRetranscribe: 'Off by default\. The selected Qwen3-ASR model re-transcribes the complete utterance/)
 })
 
 await t('strings：recognizingSec 双语占位键（{sec}）', () => {

@@ -1,37 +1,15 @@
 /**
- * zipformer2 流式 ASR（host 侧，sherpa-onnx Node WASM）。
- *
- * - 模型：csukuangfj/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30
- *   （encoder.int8.onnx ≈153.7MB / decoder.onnx / joiner.int8.onnx / tokens.txt）
- * - 懒下载：首次识别触发，断点续传（.part），上游失败自动换 host
- *   （huggingface.co <-> hf-mirror.com）。
- * - 流式协议：每「发声段」一个 OnlineStream；POST 增量 PCM（f32 LE 16k），
- *   host 记录已喂样本数只吃增量；final=1 时补 0.5s 尾垫并返回定稿文本。
- * - 下载进度经 SSE `asr-progress` 广播，完成发 `asr-ready`（client 状态条用）。
+ * Qwen3-ASR 的流式解码和可选整段复识均在 MLX 子进程运行。
+ * 宿主负责增量 PCM 协议、段生命周期以及独立的 Silero VAD。
  */
 import { statSync } from 'node:fs'
 import { redactSecrets } from './redact.ts'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { Worker } from 'node:worker_threads'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { createSenseWorkerClient, type SenseWorkerClient } from './sense-worker.ts'
-
-// sherpa-onnx 无 TS 声明，定义我们用到的极小面。
 import sherpa_onnx from 'sherpa-onnx'
-interface SherpaStream {
-  acceptWaveform(sampleRate: number, samples: Float32Array): void
-  clear(): void
-  free(): void
-}
-interface SherpaRecognizer {
-  createStream(): SherpaStream
-  isReady(stream: SherpaStream): boolean
-  decode(stream: SherpaStream): void
-  getResult(stream: SherpaStream): { text: string }
-  free(): void
-  config: { featConfig: { sampleRate: number } }
-}
+import { createQwenAsr, QWEN_ASR_CHECKPOINTS, type QwenAsr, type QwenStream } from './qwen-asr.ts'
+import { ASR_MODELS, DEFAULT_ASR_MODEL, type AsrModel } from './voice-defaults.ts'
+
 interface SherpaVad {
   acceptWaveform(samples: Float32Array): void
   /** 帧级实时检测状态：当前是否正在检测到语音（打断根治用，比 RMS 能量能区分语音/噪声）。 */
@@ -43,21 +21,11 @@ interface SherpaVad {
   reset(): void
   free(): void
 }
-const { createOnlineRecognizer, createVad } = sherpa_onnx as unknown as {
-  createOnlineRecognizer(config: Record<string, unknown>): SherpaRecognizer
+const { createVad } = sherpa_onnx as unknown as {
   createVad(config: Record<string, unknown>): SherpaVad
 }
 
 import { ensureModelFile, validateModelHost, HOST_PRIMARY, type ModelFileSpec } from './models.ts'
-
-/** 模型仓库与文件清单（SHA256 固定，供应链校验）。 */
-export const MODEL_REPO = 'csukuangfj/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30'
-const MODEL_FILES: ModelFileSpec[] = [
-  { file: 'encoder.int8.onnx', sha256: '5ac51e27981bb4dab01bb9be4958453ba50c3b61c063ddda0eab23fd3671aa4f' },
-  { file: 'decoder.onnx', sha256: '06522ad63cec0fdf6809f4e1db9bb4f7d710c34582e3b35db62ac60eccafac7e' },
-  { file: 'joiner.int8.onnx', sha256: 'b34584dc6f561089e1d747fedebb3765f2caa72c927ef54d7ca55e5ae40a814b' },
-  { file: 'tokens.txt', sha256: '6193c7ea1c96d0d9a1e9652789b40d13a8a913b434a5451e93158f5a09fd6652' },
-]
 
 /** P2-1 Silero VAD 模型：官方 sherpa 文档下载源（csukuangfj/vad，~2MB）。 */
 export const VAD_REPO = 'csukuangfj/vad'
@@ -65,24 +33,16 @@ const VAD_FILES: ModelFileSpec[] = [
   { file: 'silero_vad.onnx', sha256: 'a35ebf52fd3ce5f1469b2a36158dba761bc47b973ea3382b3186ca15b1f5af28' },
 ]
 
-/** P4-1 SenseVoice 定稿模型（int8 ~228MB，带标点 + ITN；模型总体积 160+228=388MB ≤500MB 约束）。 */
-export const SENSE_REPO = 'csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17'
-// 修复：SenseVoice 词表 tokens.txt 必须一并下载（缺则 createOfflineRecognizer 报 length 错误，定稿永远降级 zipformer）。
-const SENSE_FILES: ModelFileSpec[] = [
-  { file: 'model.int8.onnx', sha256: 'c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51' },
-  { file: 'tokens.txt', sha256: 'f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc' },
-]
-
 export interface AsrRuntimeOptions {
   cacheDir: string
   /** 模型上游 host getter（下载期读最新设置；为空用默认源）。 */
   modelHost: () => string
-  /** P4：SenseVoice 定稿重译开关（getter 实时读设置；false 时不下载/不创建模型）。 */
-  senseVoice: () => boolean
+  /** 主识别模型由语音会话固定，切换设置后下次进入生效。 */
+  asrModel?: () => AsrModel
+  /** 在句末使用同一模型复识完整音频。 */
+  retranscribe: () => boolean
   /** 断句静音阈值（getter 实时读设置，毫秒）：驱动端点 VAD 的 minSilenceDuration。 */
   silenceMs: () => number
-  /** 批 2：SenseVoice 逆文本归一化开关（getter 实时读设置；默认 true = I10）。 */
-  senseITN: () => boolean
   /** 是否允许白名单之外的模型下载源（默认关；仅 https，供应链校验）。 */
   allowCustomHost: boolean
   /** 状态广播（SSE）：{kind:'asr-progress'|'asr-ready', ...} */
@@ -129,42 +89,29 @@ export interface AsrRuntime {
   /** 模型实时状态（设置面板轮询；含下载进度/就绪/失败退避倒计时）。 */
   modelStatus(): ModelsStatus
   /** 手动重试下载（镜像切换/失败后）：清失败退避并触发对应模型 ensure。 */
-  retryModel(kind: 'asr' | 'vad' | 'sense'): Promise<boolean>
-  /** 预热（非阻塞）：后台加载 zipformer2 recognizer + VAD（+ SenseVoice 若开启），
-   *  把「首次开语音 ~5s 模型加载」前移到 host 启动，首次进入语音即时可用。 */
-  warmup(): void
-  /** 批 E：SenseVoice 预热前置（await 版）——enterMode on 时等待 worker 就绪（5s 上限），
-   *  让用户进 voice mode 时 228MB SenseVoice 模型已完成下载 + worker 已 create，
-   *  避免冷启动撞 finalize 时 20s race timeout（B5 辅因候选 3）。关闭时立即 resolve。 */
-  warmupSense(): Promise<void>
-  /** 批 A：标记缓存键过期——仅清 senseWorkerLangKey，
-   *  不主动 dispose recognizer/senseWorker；让现有 fingerprint-gated lazy 路径
-   *  （getSenseWorker:396-401）下次自然重建。设置面板拨滑块
-   *  触发 settingsScope.watch ASR 字段 diff 时调用。守 I1：in-flight finalize 拿到
-   *  旧 recognizer 引用不被 free（否则段定稿丢句）。 */
-  markStale(): void
+  retryModel(kind: 'asr' | 'vad' | 'qwen', qwenModel?: AsrModel): Promise<boolean>
+  /** 会话切换后释放不用的 Qwen 模型及其 MLX 进程。 */
+  releaseUnusedQwen(model: AsrModel): void
+  /** 语音会话开始前有界预热所选 ASR。 */
+  warmupAsr(model: AsrModel): Promise<void>
 }
 
 /** 模型状态返回（/voice-mode/models/status 载荷）。 */
-export interface ModelFileStatus {
-  name: string
-  exists: boolean
-  /** 本地文件字节（存在时）。 */
-  size: number
+interface QwenModelStatus {
+  repo: string
+  state: ReturnType<QwenAsr['state']>
 }
 export interface ModelsStatus {
-  asr: { repo: string; ready: boolean; files: ModelFileStatus[]; failLatchMs: number }
+  asr: QwenModelStatus & { ready: boolean }
+  /** 原客户端状态入口，指向 0.6B。 */
+  qwen: QwenModelStatus
+  qwenModels: Record<AsrModel, QwenModelStatus>
   vad: { repo: string; ready: boolean; size: number; failLatchMs: number }
-  sense: { repo: string; ready: boolean; size: number; failLatchMs: number; enabled: boolean }
   /** 正在下载的文件与百分比（最近一次 asr-progress 值）。 */
   progress: { file: string; percent: number } | null
 }
 
 /** PCM f32 LE 载荷 -> Float32Array（校验长度对齐）。 */
-/** 每解 N 帧让出一次事件循环：64s 单包（403 全量重发）同步 decode 会阻塞 host 主进程。 */
-const DECODE_YIELD_EVERY = 8
-const yieldToLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
-
 export function pcmToSamples(buf: Buffer): Float32Array | null {
   // 0 长度留给增量定稿（final=1 空包）由调用方构造空样本；此处仍拒非法对齐。
   if (buf.length % 4 !== 0) return null
@@ -216,7 +163,7 @@ export const CONJUNCTION_TAIL = /(然后|还有|以及|并且|而且|此外|再�
  * 导出供单测（语义判定）：连词结尾升档多等；长句给缓冲防句内小停顿误切；
  * 短句防「自然换气停顿 ≥silenceMs」即切段（B5 主因候选 1）。 */
 export function endpointConfirmMs(text: string, spokenMs: number): number {
-  const tail = text.trimEnd()
+  const tail = text.trimEnd().replace(/[\p{P}\s]+$/u, '')
   if (CONJUNCTION_TAIL.test(tail)) return CONFIRM_CONJUNCTION_MS
   if (spokenMs > CONFIRM_LONG_SENTENCE_S * 1000) return CONFIRM_LONG_SENTENCE_MS
   return CONFIRM_MIN_MS
@@ -230,21 +177,32 @@ export function rmsOf(samples: Float32Array): number {
 }
 
 export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
-  const { cacheDir, modelHost, broadcast, senseVoice, silenceMs, senseITN, allowCustomHost, bargeInMode } = options
-  /** 设置面板实时进度：记录最近一次 asr-progress（含 VAD/SenseVoice 下载）。 */
+  const { cacheDir, modelHost, broadcast, retranscribe, silenceMs, allowCustomHost, bargeInMode } = options
+  const activeAsrModel = options.asrModel ?? (() => DEFAULT_ASR_MODEL)
+  const qwenWorkers: Partial<Record<AsrModel, QwenAsr>> = {}
+  const getQwen = (model: AsrModel): QwenAsr => qwenWorkers[model] ??= createQwenAsr(model)
+  const releaseUnusedQwen = (model?: AsrModel): void => {
+    for (const variant of ASR_MODELS) {
+      if (variant === model) continue
+      qwenWorkers[variant]?.dispose()
+      delete qwenWorkers[variant]
+    }
+  }
+  const qwenStatus = (model: AsrModel): QwenModelStatus => ({
+    repo: QWEN_ASR_CHECKPOINTS[model].repo, state: getQwen(model).state(),
+  })
+  /** 设置面板实时进度：记录最近一次 asr-progress（VAD 下载）。 */
   let lastProgress: { file: string; percent: number } | null = null
   const localBroadcast = (event: string, payload: unknown): void => {
     if (event === 'asr-progress') lastProgress = payload as { file: string; percent: number }
     broadcast(event, payload)
   }
-  const repoDir = join(cacheDir, MODEL_REPO)
   const vadDir = join(cacheDir, VAD_REPO)
-  const senseDir = join(cacheDir, SENSE_REPO)
   /** 规范化模型源（下载期读最新设置；非法值回退官方源；白名单由 models.ts 强制）。 */
   const normalizedModelHost = (): string => validateModelHost(modelHost(), allowCustomHost) ?? HOST_PRIMARY
   /** 段对象（epoch = 客户端段身份）。 */
   interface Segment {
-    stream: SherpaStream
+    qwen: { worker: QwenAsr; stream: QwenStream }
     fed: number
     vad: SherpaVad | null
     speechConfirmed: boolean
@@ -252,7 +210,7 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
     pendingEndpoint: { at: number; confirmMs: number; textAtPending: string } | null
     /** 上次 partial 文本（P2-2 无新实词提前判完判据）。 */
     lastText: string
-    /** P4-1：本段全量样本（16k f32；SenseVoice 定稿重译用）。 */
+    /** 本段全量 PCM，用于恢复流或进行整段复识。 */
     allSamples: Float32Array[]
     /** 最近一次 feed 时刻（host 侧超时回收判定）。 */
     lastActivity: number
@@ -267,15 +225,11 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
     } catch {
       // ignore
     }
-    try {
-      s.stream.free()
-    } catch {
-      // ignore
-    }
+    s.qwen.worker.freeStream(s.qwen.stream)
   }
   /** 后台模型下载取消控制器：dispose 时中止在途下载（防热重载后台残留）。 */
   const dlAbort = new AbortController()
-  /** 按 (sessionId, epoch) 串行化 feedRaw：防止 decode yieldToLoop / ensureSessionVad 让出期间
+  /** 按 (sessionId, epoch) 串行化 feedRaw：防止 异步解码或 VAD 初始化 让出期间
    *  同段并发 partial/final 交错读写或释放同一 WASM stream。 */
   const segChains = new Map<string, Promise<void>>()
   const withSegLock = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
@@ -301,80 +255,13 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
    *  final 重试时返回同文；同时作废「定稿后迟到 partial 重建幽灵段」。 */
   const finalized = new Map<string, Map<number, AsrTranscript>>()
   /** 定稿进行中：sessionId -> epoch -> 定稿结果。并发 final（客户端重试撞上首发
-   *  定稿的 senseP 窗口）共享同一结果，防「首发已删段未缓存、重试重建空段」丢句。 */
+   *  定稿的 复识窗口）共享同一结果，防「首发已删段未缓存、重试重建空段」丢句。 */
   const finalizing = new Map<string, Map<number, Promise<AsrTranscript>>>()
   /** 会话 reset 代际（重入/打断递增）：在途 finalize 完成时据此判定是否还能写缓存，
    *  防「重入后 epoch 归零，撞上旧会话陈旧缓存条目返回错误文本」的重入冲突。 */
   const resetGen = new Map<string, number>()
 
-  let recognizer: SherpaRecognizer | null = null
-  /**
-   * M-2（Issue #15 R2）：dispose 后禁止 zipformer recognizer 懒重建。
-   *
-   * 漏洞（与 senseDisposed/M7① 同型，但 zipformer 侧此前没有守卫）：dispose() 只 free
-   * **当时已存在**的 recognizer；而在途的 ensureModels()（首用要下 153MB encoder，窗口
-   * 以秒计）完成后，getRecognizer 会新建 recognizer 并赋值回闭包——这个 dispose 完全
-   * 不知道的 ~150MB WASM 块再无人 free（热重载每代泄漏一块，长命 host 进程内线性累积）。
-   * 修法：dispose 置位本标志；getRecognizer 在 await 之后、创建之前判序，已 dispose
-   * 则返回 null，绝不新建（与 senseDisposed 相同的「完成前判序」思路）。
-   */
-  let recognizerDisposed = false
-  let modelsReady = false
-  let modelsLoading: Promise<boolean> | null = null
-  /** ASR 模型下载失败退避（与 vad/sense 一致）：源不可达时 60s 内不重试，
-   *  否则每拍 partial 都触发一轮下载尝试，增量识别被拉垮数百 ms。 */
-  let asrFailAt = 0
-
-  const ensureModels = async (): Promise<boolean> => {
-    if (modelsReady) return true
-    // 下载失败退避：60s 内不重试（与 VAD/SenseVoice 语义一致；期间作 loading）。
-    if (Date.now() < asrFailAt) return false
-    if (!modelsLoading) {
-      modelsLoading = (async () => {
-        // 逐文件 ensure：已存在则校验 SHA256（篡改/损坏自愈重下），缺失则懒下载。
-        // 不能只查存在性就跳过——否则损坏模型绕过校验被 recognizer 加载后崩溃。
-        for (const f of MODEL_FILES) {
-          if (!(await ensureModelFile({ repo: MODEL_REPO, repoDir, spec: f, primaryHost: normalizedModelHost(), allowCustomHost, broadcast: localBroadcast, signal: dlAbort.signal }))) {
-            asrFailAt = Date.now() + 60000
-            broadcast('asr-error', { file: f.file })
-            return false
-          }
-        }
-        modelsReady = true
-        broadcast('asr-ready', {})
-        return true
-      })().finally(() => {
-        modelsLoading = null
-        lastProgress = null // I-13：成功/失败都清，否则设置面板永久显示「下载中 x%」遮蔽失败态
-      })
-    }
-    return modelsLoading
-  }
-
-  const getRecognizer = async (): Promise<SherpaRecognizer | null> => {
-    // M-2：入口判序——dispose 之后不得再起 recognizer 初始化。
-    if (recognizerDisposed) return null
-    if (!(await ensureModels())) return null
-    // M-2：await 期间 dispose 可能已到达（ensureModels 首用要下 153MB encoder）——
-    // 此时新建的 recognizer 无人 free，判序拦下，绝不赋值回闭包。
-    if (recognizerDisposed) return null
-    if (recognizer) return recognizer
-    const t = (f: string): string => join(repoDir, f)
-    recognizer = createOnlineRecognizer({
-      modelConfig: {
-        transducer: {
-          encoder: t('encoder.int8.onnx'),
-          decoder: t('decoder.onnx'),
-          joiner: t('joiner.int8.onnx'),
-        },
-        tokens: t('tokens.txt'),
-        numThreads: 4,
-        provider: 'cpu',
-        debug: 0,
-      },
-    })
-    return recognizer
-  }
+  let disposed = false
 
   // --- P2-1 Silero VAD：独立懒下载（失败仅降级端点提示，不阻塞 ASR）。 ---
   let vadModelReady = false
@@ -420,10 +307,10 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
     })
   /** 为会话惰性创建 Silero VAD（每段一次；模型缺失返回 null = 客户端静音兜底）。 */
   const ensureSessionVad = async (seg: Segment): Promise<SherpaVad | null> => {
-    if (seg.freed || recognizerDisposed) return null
+    if (seg.freed || disposed) return null
     if (seg.vad) return seg.vad
     const vadPath = await ensureVadModel()
-    if (!vadPath || seg.freed || recognizerDisposed) return null
+    if (!vadPath || seg.freed || disposed) return null
     if (seg.vad) return seg.vad
     // 端点 VAD 的静音阈值跟随设置（秒），用于判定是否说完；
     // 检测 VAD（打断）仍用短阈值 0.35 + 默认 0.5s，与断句解耦。
@@ -437,11 +324,11 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
   /** 检测 VAD 最近使用时刻（90s 清扫依据；reset/dispose 之外的生命周期兜底）。 */
   const detectVadLastUse = new Map<string, number>()
   const ensureDetectVad = async (sessionId: string): Promise<PlaybackVad | null> => {
-    if (recognizerDisposed) return null
+    if (disposed) return null
     const existing = detectVads.get(sessionId)
     if (existing) return existing
     const vadPath = await ensureVadModel()
-    if (!vadPath || recognizerDisposed) return null
+    if (!vadPath || disposed) return null
     const existingAfter = detectVads.get(sessionId)
     if (existingAfter) return existingAfter
     // 检测 VAD 更灵敏（0.35 vs 端点 0.5）：打断要抓轻声/正常音量的人声前沿，
@@ -451,130 +338,6 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
     return detector
   }
 
-  // --- P4-1 SenseVoice 定稿重译：懒下载 + 懒创建（失败自然降级 zipformer 定稿）。 ---
-  let senseModelReady = false
-  let senseLoading: Promise<string | null> | null = null
-  /** I1：SenseVoice 下载失败退避（失败后 60s 内不再尝试，防每句定稿卡 228MB 下载）。 */
-  let senseFailAt = 0
-  /** B4：SenseVoice worker 创建失败退避（60s），防每拍 partial（~200ms）无限 fork 崩溃风暴。 */
-  let senseWorkerFailAt = 0
-  const ensureSenseModel = async (): Promise<string | null> => {
-    if (senseModelReady) return join(senseDir, SENSE_FILES[0].file)
-    if (Date.now() < senseFailAt) return null
-    if (!senseLoading) {
-      senseLoading = (async () => {
-        for (const f of SENSE_FILES) {
-          if (!(await ensureModelFile({ repo: SENSE_REPO, repoDir: senseDir, spec: f, primaryHost: normalizedModelHost(), allowCustomHost, broadcast: localBroadcast, signal: dlAbort.signal }))) {
-            senseFailAt = Date.now() + 60000
-            return null
-          }
-        }
-        senseModelReady = true
-        return join(senseDir, SENSE_FILES[0].file)
-      })().finally(() => {
-        senseLoading = null
-        lastProgress = null // I-13：成功/失败都清，否则设置面板永久显示「下载中 x%」遮蔽失败态
-      })
-    }
-    return senseLoading
-  }
-  // —P4-1（离主线程）SenseVoice 解码跑在 worker 线程：主线程只做消息 RPC。—
-  // worker 崩溃/退出/终止后置 null，下次调用懒重建（期间降级 zipformer）。
-  let senseWorker: SenseWorkerClient | null = null
-  let senseWorkerSyncing: Promise<SenseWorkerClient | null> | null = null
-  /** 批 2：上次建 worker 用的 language+ITN 指纹；变化触发 terminate+重建。 */
-  let senseWorkerLangKey = ''
-  let senseDisposed = false
-  const getSenseWorker = async (): Promise<SenseWorkerClient | null> => {
-    if (!senseVoice()) return null // P4：开关关闭 → 只用流式 zipformer
-    if (senseDisposed) return null
-    // 批 7O：语言已固定 'auto'（批 7M 砍 recognitionLanguage），指纹仅剩 ITN 一维——
-    // buildSenseLangKey 内联为 `auto\0{itn}`（asr-sense-key.ts 半死模块收缩）。
-    const langKey = `auto\u0000${senseITN() ? '1' : '0'}`
-    // 批 2：lang 变化 → 终止旧 worker（createSenseWorkerClient 已 reject pending，见 sense-worker.ts:135）
-    if (senseWorker && langKey !== senseWorkerLangKey) {
-      void senseWorker.terminate()
-      senseWorker = null
-      senseWorkerSyncing = null
-    }
-    if (senseWorker) return senseWorker
-    if (Date.now() < senseWorkerFailAt) return null
-    if (senseWorkerSyncing && langKey === senseWorkerLangKey) return senseWorkerSyncing
-    const myLangKey = langKey
-    senseWorkerLangKey = myLangKey
-    const syncP = (async () => {
-      // M7①：dispose 已到达则根本不要起初始化（含其后的模型 ensure 与 fork）。
-      if (senseDisposed) return null
-      const sensePath = await ensureSenseModel()
-      if (!sensePath || senseDisposed || senseWorkerLangKey !== myLangKey) return null
-      try {
-        // worker 文件与 lib/index.js 同级：相对 bundle 所在目录解析，转绝对路径（Node 拒绝 file:// 字符串）。
-        const workerPath = fileURLToPath(new URL('./sense-worker.mjs', import.meta.url))
-        const w = new Worker(workerPath, {
-          workerData: {
-            sherpaModule: 'sherpa-onnx',
-            modelDir: senseDir,
-            language: 'auto',
-            useITN: myLangKey.endsWith('1') ? 1 : 0,
-          },
-        })
-        const client = createSenseWorkerClient(w)
-        // 崩溃/退出自动重建：清引用后下次 getSenseWorker 懒重建（防永久降级 zipformer）。
-        client.onDeath(() => {
-          if (senseWorker === client) {
-            senseWorker = null
-            senseWorkerSyncing = null // 清同步位：否则下次 getSenseWorker 命中旧的已解析 promise，永久降级 zipformer
-            senseWorkerLangKey = '' // 清 lang 指纹：下次重建用最新设置
-          }
-        })
-        // 建 recognizer（worker 内 create；主线程只等回执，不阻塞事件循环）。
-        if (!(await client.request('create'))) {
-          await client.terminate()
-          throw new Error('sense worker create returned false')
-        }
-        // M7① / B4：create 期间 dispose 或配置变更可能已到达。此时绝不赋值、直接销毁。
-        if (senseDisposed || senseWorkerLangKey !== myLangKey) {
-          await client.terminate()
-          return null
-        }
-        senseWorker = client
-        return client
-      } catch (e) {
-        senseWorkerFailAt = Date.now() + 60000
-        console.warn('[dsh-voice-mode] SenseVoice worker init failed: ' + redactSecrets(e))
-        // A1 审计 Minor：静默降级到 FunASR 时用户无感知（质量变了但无解释）。
-        // 走 SSE 下行提示（瞬态、不阻断识别）。
-        broadcast?.('asr-notice', { code: 'sense_degraded' })
-        return null
-      }
-    })().finally(() => {
-      // 未产出时清空同步位，令下次调用可重建（否则恒 null）。
-      if (senseWorkerSyncing === syncP && (!senseWorker || senseDisposed)) senseWorkerSyncing = null
-    })
-    senseWorkerSyncing = syncP
-    return syncP
-  }
-  /** P4-1：整段 PCM → worker 内 SenseVoice 离线定稿（失败返回 null，上层降级 zipformer）。 */
-  const senseTranscribe = async (allSamples: Float32Array[]): Promise<string | null> => {
-    try {
-      const worker = await getSenseWorker()
-      if (!worker) return null
-      const total = allSamples.reduce((acc, c) => acc + c.length, 0)
-      if (total === 0) return null
-      const buf = new Float32Array(total)
-      let off = 0
-      for (const c of allSamples) {
-        buf.set(c, off)
-        off += c.length
-      }
-      // fetch 侧 Promise.race(10s) 在 worker 异步回执下真正可触发（主线程不被 decode 占住）。
-      return await worker.request('decode', buf)
-    } catch (e) {
-      console.warn('[dsh-voice-mode] SenseVoice re-transcribe failed: ' + redactSecrets(e))
-      return null
-    }
-  }
-
   const feedRaw = async (
     sessionId: string,
     samples: Float32Array,
@@ -582,37 +345,30 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
     offset = 0,
     epoch = 0,
     manualPressed = false,
-  ): Promise<{ text: string; loading?: boolean; endpoint?: boolean; isSpeech?: boolean }> => {
+  ): ReturnType<AsrRuntime['feed']> => {
     // 批 7N（ADR-0006）：manual 模式下用户必须按住 mic/Ctrl 才允许 feed 入流。
     // 外放回声不会触发 VAD 自动打断，但常规 ASR 仍会拾取回声入段——所以 manual 模式
     // 默认拒绝未按住帧（防御性服务端守卫；客户端 asr.ts:handleAudio 已先做同样守卫）。
     // auto 模式不限制（保持原行为不变；不变量 I2 不动）。
-    if (bargeInMode() === 'manual' && !manualPressed) {
+    if (disposed || (bargeInMode() === 'manual' && !manualPressed)) {
       return { text: '' }
     }
-    const rec = await getRecognizer()
-    if (!rec) return { text: '', loading: true }
-    if (recognizerDisposed) return { text: '' }
-    // 预热 SenseVoice recognizer：说话早期即并行创建（228MB 加载 2-5s 阻塞事件循环，
-    // 若拖到 final 同步等待会阻塞宿主响应 → 浏览器链路上游超时兜底 502）。
-    // 预热失败静默（final 时如仍未就绪则走 Promise.race 20s 降级 zipformer）。
-    // 修复：仅在 senseVoice 开启时预热/下载——关闭时不得下载 228MB 大模型
-    // （否则与设置语义「关闭可省模型只走流式识别」矛盾，且冲破总体积预算）。
-    if (!final && senseVoice()) {
-      // 预热 worker（模型下载 + worker 内 create）：阻塞在 worker 线程，主线程只等回执。
-      void getSenseWorker().catch(() => {})
-    }
+    const myGen = resetGen.get(sessionId) ?? 0
+    const qwen = getQwen(activeAsrModel())
     return withSegLock(`${sessionId}\u0000${epoch}`, async () => {
-      if (recognizerDisposed) return { text: '' }
+      if (disposed || (resetGen.get(sessionId) ?? 0) !== myGen) return { text: '' }
       // 幂等守卫：该 epoch 已定稿（客户端对瞬时失败的 final 重试 / 定稿后迟到 partial）→
       // 返回缓存文本、不重建流。
       const finMap = finalized.get(sessionId)
-      const myGen = resetGen.get(sessionId) ?? 0 // 定稿代际快照：会话 reset 时递增
       const cached = finMap?.get(epoch)
       if (cached !== undefined) return cached
       // 并发 final 守卫前置：同 epoch 已在定稿时立刻复用（避免再重建段或重复解码）。
       const existingInflight = finalizing.get(sessionId)?.get(epoch)
       if (final && existingInflight) return existingInflight
+      void qwen.prepare()
+      const state = qwen.state()
+      if (state === 'loading') return { text: '', loading: true }
+      if (state !== 'ready') throw new Error(`Qwen3-ASR unavailable (${state})`)
       let sessSegs = segments.get(sessionId)
       if (!sessSegs) {
         sessSegs = new Map<number, Segment>()
@@ -621,7 +377,11 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
       let seg = sessSegs.get(epoch)
       if (!seg) {
         if (samples.length === 0 && final) return { text: '' }
-        seg = { stream: rec.createStream(), fed: 0, vad: null, speechConfirmed: false, pendingEndpoint: null, lastText: '', allSamples: [], lastActivity: Date.now(), freed: false }
+        seg = {
+          qwen: { worker: qwen, stream: qwen.createStream() },
+          fed: 0, vad: null, speechConfirmed: false, pendingEndpoint: null, lastText: '',
+          allSamples: [], lastActivity: Date.now(), freed: false,
+        }
         sessSegs.set(epoch, seg)
       }
       seg.lastActivity = Date.now()
@@ -629,36 +389,33 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
       // （兼容旧客户端 offset=0 全量上传；若 final 且无新数据，仅补尾垫）。
       let endpoint = false
       let text = ''
+      const qwenStream = seg.qwen
       // 打断根治阶段一：Silero VAD 帧级检测结果（仅非 final 时有意义，VAD 缺失时为 undefined）。
       let isSpeech: boolean | undefined
       if (offset + samples.length > seg.fed) {
         const skip = Math.max(seg.fed - offset, 0)
         const inc = samples.subarray(skip)
-        if (seg.freed || recognizerDisposed) return { text: '' }
-        seg.stream.acceptWaveform(rec.config.featConfig.sampleRate, inc)
+        if (seg.freed || disposed) return { text: '' }
         seg.fed = offset + samples.length
-        // P4-1：累积本段全量（SenseVoice 定稿重译输入）；有界防御——异常客户端绕过
-        // 前端 30s 段上限时，超 60s 不再累积（防无界内存；zipformer 流不受影响）。
-        if (seg.fed <= rec.config.featConfig.sampleRate * 60) seg.allSamples.push(inc)
-        {
-          let n = 0
-          while (!seg.freed && !recognizerDisposed && rec.isReady(seg.stream)) {
-            rec.decode(seg.stream)
-            // 分块让出：大包（全量重发/长段）不再整段霸占事件循环；恢复后必复检 freed/disposed。
-            if (++n % DECODE_YIELD_EVERY === 0) await yieldToLoop()
+        // 保留 16 kHz PCM，用于流丢失后恢复 Qwen，以及可选的同模型复识。
+        if (seg.fed <= 16000 * 60) seg.allSamples.push(inc)
+        let qwenFailure: unknown
+        if (!final) {
+          try {
+            text = await qwenStream.worker.decode(qwenStream.stream, seg.allSamples, false)
+            seg.lastText = text
+          } catch (error) {
+            qwenFailure = error
           }
         }
-        if (seg.freed || recognizerDisposed) return { text: '' }
-        // 取 ASR 结果（确认窗口的无新实词判据用）。
-        text = rec.getResult(seg.stream).text
-        seg.lastText = text
+        if (seg.freed || disposed) return { text: '' }
         // P2-1/P2-2：同一增量喂 Silero VAD；完整说话段（静音 ≥ 0.5s）完成 → 端点判定。
         // P2-2/P2-3 语义确认窗口：短句保底 CONFIRM_MIN_MS（200ms）；长句 350ms；列举连词结尾升档 800ms。
         // 待确认期间「又开口（RMS 续说）」取消端点；达到 confirmMs 才判完成（不再用 CONFIRM_MIN_MS 短路升档窗口）。
         // 定稿也检查尚未上传的尾部。末包才到时使用已预热的 VAD，避免为一次定稿等待模型下载。
         if (!final || seg.vad || vadModelReady) {
           const vad = await ensureSessionVad(seg)
-          if (seg.freed || recognizerDisposed) return { text: '' }
+          if (seg.freed || disposed) return { text: '' }
           if (vad) {
             // 1) 确认窗口内的次批增量：先判续说/到点。
             if (!final && seg.pendingEndpoint) {
@@ -696,64 +453,46 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
             }
           }
         }
+        if (qwenFailure) throw qwenFailure
       }
       if (!final) return { text, endpoint, isSpeech, speechConfirmed: seg.speechConfirmed }
-      if (seg.freed || recognizerDisposed) return { text: '' }
+      if (seg.freed || disposed) return { text: '' }
       // 并发 final 守卫：同 epoch 已在定稿 → 等待并复用其结果。
       const inflightMap = finalizing.get(sessionId)
       const inflightP = inflightMap?.get(epoch)
       if (inflightP) return inflightP
-      // 同步摘除本段（先于 free）：否则 senseP 窗口内 reset()/dispose() 会遍历 segments
+      // 同步摘除本段（先于 free）：否则 复识窗口内 reset()/dispose() 会遍历 segments
       // 对已 free 的 stream/vad 二次释放（WASM double-free Blocker）。
       sessSegs.delete(epoch)
       if (sessSegs.size === 0) segments.delete(sessionId)
-      // B4：20s 超时驱逐卡死的 SenseVoice worker，防止后续全部定稿永久头阻塞超时。
-      const evictWedgedSenseWorker = (): void => {
-        const wedged = senseWorker
-        if (wedged) {
-          senseWorker = null
-          senseWorkerSyncing = null
-          void wedged.terminate().catch(() => undefined)
-        }
-      }
-      // 定稿工作封装为 promise 并登记，供并发 final 复用。
+      // 同一 worker 先收尾流式解码，再用可选的离线解码复识完整音频。
+      // 定稿总等待预算 20s，给客户端 25s 的请求超时留余量。
+      const useSecondPass = retranscribe()
       const finalizeP = (async (): Promise<string> => {
+        const started = Date.now()
         const all = seg.allSamples
-        let senseTimer: ReturnType<typeof setTimeout> | null = null
-        const senseP = all.length > 0
-          ? Promise.race([
-              senseTranscribe(all),
-              new Promise<null>((resolve) => {
-                senseTimer = setTimeout(() => { evictWedgedSenseWorker(); resolve(null) }, 20000)
-              }),
-            ]).finally(() => {
-              if (senseTimer) clearTimeout(senseTimer)
-            })
-          : Promise.resolve(null)
-        let settled = seg.lastText
         try {
-          if (!seg.freed && !recognizerDisposed) {
-            // 定稿：尾垫 0.5s 静音让尾部字 flush 出来。
-            const pad = new Float32Array(rec.config.featConfig.sampleRate / 2)
-            seg.stream.acceptWaveform(rec.config.featConfig.sampleRate, pad)
-            let n = 0
-            while (!seg.freed && !recognizerDisposed && rec.isReady(seg.stream)) {
-              rec.decode(seg.stream)
-              if (++n % DECODE_YIELD_EVERY === 0) await yieldToLoop()
+          const streamingText = await qwenStream.worker.decode(qwenStream.stream, all, true)
+          const remainingMs = 20000 - (Date.now() - started)
+          if (!useSecondPass || all.length === 0 || remainingMs <= 0 || disposed || (resetGen.get(sessionId) ?? 0) !== myGen) {
+            return streamingText
+          }
+          try {
+            const text = await qwenStream.worker.retranscribe(all, remainingMs)
+            return text.trim() ? text : streamingText
+          } catch (error) {
+            console.warn('[dsh-voice-mode] Qwen3-ASR re-transcription failed: ' + redactSecrets(error))
+            if (!disposed && (resetGen.get(sessionId) ?? 0) === myGen) {
+              broadcast('asr-notice', { sessionId, code: 'retranscribe_failed' })
             }
-            if (!seg.freed && !recognizerDisposed) {
-              settled = rec.getResult(seg.stream).text
-            }
+            return streamingText
           }
         } finally {
           freeSegment(seg)
         }
-        const sense = await senseP
-        // 空串掩蔽修复：SenseVoice 返回空/空白视同未产出，回退 zipformer 定稿。
-        return (sense && sense.trim() ? sense : settled) || ''
       })().then((finalText) => {
         const transcript = { text: finalText, speechConfirmed: seg.speechConfirmed }
-        if ((resetGen.get(sessionId) ?? 0) !== myGen) return transcript
+        if (disposed || (resetGen.get(sessionId) ?? 0) !== myGen) return transcript
         let fm = finalized.get(sessionId)
         if (!fm) {
           fm = new Map<number, AsrTranscript>()
@@ -774,12 +513,11 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
         return transcript
       }).catch((e) => {
         // I7 修复：与 .then 同口径校验代际——旧定稿在 reset+新会话 epoch=0 后抛错不得删新登记。
-        if ((resetGen.get(sessionId) ?? 0) !== myGen) return { text: '' }
+        if (disposed || (resetGen.get(sessionId) ?? 0) !== myGen) return { text: '' }
         const ff = finalizing.get(sessionId)
         ff?.delete(epoch)
         if (ff && ff.size === 0) finalizing.delete(sessionId)
-        console.warn('[dsh-voice-mode] finalize failed: ' + redactSecrets(e))
-        return { text: '' }
+        throw e // 客户端可全量重试；不把后端故障伪装为识别出的空句。
       })
       if (!inflightMap) {
         finalizing.set(sessionId, new Map<number, Promise<AsrTranscript>>())
@@ -811,7 +549,7 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
     // 会话轮转下只增不消。此处按「segments 已无该 sid」判定孤立并回收。
     //
     // R2 验真轮（Important 回归修复）：判定必须同时排除 finalizing 在途定稿。
-    // finalize 入口同步摘段（:581-582）后，整个 senseP 窗口（≤~21s）内
+    // finalize 入口同步摘段（:581-582）后，整个 复识窗口（≤~21s）内
     // segments.has(sid) 恒为 false，而 finalizing 在 :654 同步登记、:641/:647/:762
     // （reset 内 delete(sessionId)）/ :798（clear()）清除——是精确的在途信号。若只判
     // segments，30s 一扫约 70% 概率落入窗口，resetGen.delete 使代际计数器可复用：
@@ -902,18 +640,8 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
     dispose: () => {
       clearInterval(sweepTimer)
       dlAbort.abort(new Error('asr runtime disposed'))
-      // M7①：先置位再清理——令在途的 getSenseWorker 初始化在完成前判序退出
-      // （否则它会把一个 dispose 不知道的 Worker 赋值回 senseWorker，线程泄漏）。
-      senseDisposed = true
-      // M-2：同样先置位再释放——令在途的 getRecognizer 在创建前判序退出
-      // （否则它会新建一个 dispose 不知道的 ~150MB WASM recognizer 并赋值回闭包，
-      //  该块再无人 free，热重载每代泄漏一块）。
-      recognizerDisposed = true
-      // 释放 SenseVoice worker（terminate 常驻线程，防热重载后线程泄漏）。
-      let w = senseWorker
-      senseWorker = null
-      senseWorkerSyncing = null
-      if (w) void w.terminate()
+      disposed = true
+      releaseUnusedQwen()
       for (const [, sessSegs] of segments) {
         for (const [, s] of sessSegs) {
           freeSegment(s)
@@ -923,13 +651,6 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
       finalized.clear()
       finalizing.clear()
       resetGen.clear()
-      // 释放 zipformer recognizer（WASM ~150MB+）：热重载/卸载否则每代泄漏一块大内存。
-      try {
-        recognizer?.free?.()
-      } catch {
-        // ignore
-      }
-      recognizer = null
       for (const [, dv] of detectVads) {
         try {
           dv.vad.free?.()
@@ -940,60 +661,21 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
       detectVads.clear()
       detectVadLastUse.clear()
     },
-    warmup: () => {
-      // 非阻塞预热：host 启动即后台加载，把 ~5s 模型加载前移。
-      // 逐项 fire-and-forget，任一项失败不影响其它；下载失败会走既有 60s 退避。
-      void getRecognizer().catch(() => undefined)
+    warmupAsr: async (model) => {
+      if (disposed) return
       void ensureVadModel().catch(() => undefined)
-      if (senseVoice()) void getSenseWorker().catch(() => undefined)
+      let timeout: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          getQwen(model).prepare(true),
+          new Promise<void>((resolve) => { timeout = setTimeout(resolve, 5000) }),
+        ])
+      } finally {
+        if (timeout) clearTimeout(timeout)
+      }
     },
-    // 批 E：SenseVoice 预热前置 enterMode——返回 Promise 让 /toggle on=true await，
-    // 内部 5s 上限防止慢模型下载 hang 住 enterMode（失败/超时静默降级走 finalize 时 race）。
-    warmupSense: async (): Promise<void> => {
-      if (!senseVoice()) return // 关闭时不预热（与 warmup() 语义对齐，遵守 I10）
-      // 5s 上限：典型冷启动 2-5s；超过则上层 fallback 不阻塞 /toggle 返回。
-      // Minor-3（Issue #15 R12）：持句柄 + race 落定即 clear——同型反模式第三处
-      // （前两处：senseP :620-629、listEdgeVoices :177-185）。早年该 timer 为 ref'd
-      // 且无句柄：每次 /toggle on（index.ts await asr.warmupSense()）都留一个 ≤5s 的
-      // 悬挂 ref'd timer，关停窗口内拖住 host 自然退出。按 OQ-3 裁定不取 unref，
-      // 与另两处修法一致。
-      let warmupTimer: ReturnType<typeof setTimeout> | null = null
-      await Promise.race([
-        getSenseWorker().then(() => undefined).catch(() => undefined),
-        new Promise<void>((resolve) => {
-          warmupTimer = setTimeout(resolve, 5000)
-        }),
-      ]).finally(() => {
-        if (warmupTimer) clearTimeout(warmupTimer)
-      })
-    },
-    // 批 A：仅清缓存键——不 dispose recognizer/senseWorker，避免破坏 I1（in-flight
-    // finalize 拿到的旧 recognizer 引用被 free 会丢句）。让现有 fingerprint-gated 路径
-    // （getSenseWorker:396-401）下次自然触发重建。
-    markStale: () => {
-      senseWorkerLangKey = ''
-      senseWorkerFailAt = 0
-    },
+    releaseUnusedQwen,
     modelStatus: () => {
-      // 同步快照（大小 stat 用已缓存信息：asr 文件逐个 stat 是异步——模型状态为诊断用途，损失精度可接受：
-      // 改为同步收集已存在文件大小并异步顺带）。为接口简单，直接返回收集结果：
-      const asrFiles: ModelFileStatus[] = MODEL_FILES.map((n) => ({
-        name: n.file,
-        exists: (() => {
-          try {
-            return statSync(join(repoDir, n.file)).isFile()
-          } catch {
-            return false
-          }
-        })(),
-        size: (() => {
-          try {
-            return statSync(join(repoDir, n.file)).size
-          } catch {
-            return 0
-          }
-        })(),
-      }))
       const vadSize = (() => {
         try {
           return statSync(join(vadDir, VAD_FILES[0].file)).size
@@ -1001,61 +683,33 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
           return 0
         }
       })()
-      const senseSize = (() => {
-        try {
-          return statSync(join(senseDir, SENSE_FILES[0].file)).size
-        } catch {
-          return 0
-        }
-      })()
-      const senseAllExist = SENSE_FILES.every((f) => {
-        try {
-          const st = statSync(join(senseDir, f.file))
-          return st.isFile() && st.size > 0
-        } catch {
-          return false
-        }
-      })
+      const qwenModels = {
+        'qwen3-asr': qwenStatus('qwen3-asr'),
+        'qwen3-asr-1.7b': qwenStatus('qwen3-asr-1.7b'),
+      }
       return {
-        // ready 语义 = 文件可用（exists），而非进程内是否已实例化——
-        // 重启后文件齐全却显示「未下载」会误导用户（体验修复）。
-        asr: {
-          repo: MODEL_REPO,
-          ready: asrFiles.every((f) => f.exists),
-          files: asrFiles,
-          failLatchMs: Math.max(0, asrFailAt - Date.now()),
-        },
+        asr: { ...qwenModels[activeAsrModel()], ready: qwenModels[activeAsrModel()].state === 'ready' },
+        qwen: qwenModels['qwen3-asr'],
+        qwenModels,
         vad: {
           repo: VAD_REPO,
           ready: vadSize > 0,
           size: vadSize,
           failLatchMs: Math.max(0, vadFailAt - Date.now()),
         },
-        sense: {
-          repo: SENSE_REPO,
-          ready: senseAllExist,
-          size: senseSize,
-          failLatchMs: Math.max(0, Math.max(senseFailAt, senseWorkerFailAt) - Date.now()),
-          enabled: senseVoice(),
-        },
         progress: lastProgress,
       }
     },
-    retryModel: async (kind) => {
+    retryModel: async (kind, model) => {
+      if (disposed) return false
       if (kind === 'vad') {
         vadFailAt = 0
         return !!(await ensureVadModel())
       }
-      if (kind === 'sense') {
-        if (!senseVoice()) return false // 关闭时不下载 228MB（与设置语义一致）
-        senseFailAt = 0
-        senseWorkerFailAt = 0
-        return !!(await ensureSenseModel())
-      }
-      // asr：已就绪则无需动作；未就绪则触发下载（模型下载失败时点重试补下）。
-      if (modelsReady) return true
-      asrFailAt = 0
-      return await ensureModels()
+      const qwen = getQwen(model ?? (kind === 'asr' ? activeAsrModel() : DEFAULT_ASR_MODEL))
+      void qwen.prepare(true)
+      const state = qwen.state()
+      return state === 'loading' || state === 'ready'
     },
   }
 }

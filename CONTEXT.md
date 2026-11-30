@@ -7,7 +7,7 @@
 
 ## 是什么
 
-DSH 语音双工插件：进入语音模式 → 流式识别入草稿 → 静音累积、长静音自动发送 → 按句朗读+字幕 → 开口打断。识别本地（zipformer2 流式 + SenseVoice 定稿）。TTS 默认在线 Edge 小晓，可选本地 VITS 或 Kokoro（默认 FP32，可选 int8）。
+DSH 语音双工插件：进入语音模式 → 流式识别入草稿 → 静音累积、长静音自动发送 → 按句朗读+字幕 → 开口打断。识别在 Apple 芯片 Mac 本地运行（Qwen3-ASR 1.7B 8-bit（默认）或 0.6B 8-bit，可选同模型二次识别（默认关闭））。TTS 默认在线 Edge 小晓，可选本地 Kokoro FP32（CPU）或 OpenAI 兼容接口。
 
 ## 打断检测链（架构）
 
@@ -44,7 +44,7 @@ DSH 语音双工插件：进入语音模式 → 流式识别入草稿 → 静音
   分支成立）；打断 confirmMs 517/488ms（超 256ms 理论下限 ~90%，尾部由 HTTP 往返 p99≈430ms 主导——
   detect 通道 `detectInFlight` 串行化，ADR-0003 必要性实证）；耳机用户语音 crest 9.5dB < 残差 12.8dB
   （ADR-0001 物理边界形态实证）。详见 docs/findings/2026-09-14-fixture-verdict.md。
-- 本地 TTS 模型：就绪以「模型文件已下载」为准（跨引擎持久，非子进程 init）；`/models/download` 触发下载、`/models/clean` 删除本地；int8/fp32 分目录缓存、切换不重下。
+- 本地 TTS 模型：`/models/download` 准备当前模型。`/models/clean` 删除 Kokoro 缓存。
 - **宿主兼容 0.1.1-rc.2 → 0.2.3-alpha.2**（按已测版本记录验证，未测版本不保证，engines.dsh=`>=0.1.1-rc.2 <0.3.0-0` 带上界——dsh 0.2.1-alpha.4 起 next/alpha 通道 engines.dsh 单独硬校验，不满足即拒绝加载，上界封 0.3.0 防未验证大版本被放行；0.1.7+ 走设置双路径 shim：客户端无 `settingsScope`（**不得列入 client inject**，用 `ctx.get` 可选查找）、官方存储拒写本插件条目 → 用户设置落 `$DSH_HOME/voice-mode.settings.json`（`src/settings-store.ts`，端点 `/voice-mode/settings`）；设置卡片槽位 ≤0.1.5=`settings.plugin.item`、≥0.1.6-alpha=`plugins.bundle.config`（两个都注册）；设置弹窗入口三次迁移：≤0.2.0 侧栏/More 菜单 → 0.2.1-alpha.4/5 起侧栏底部「Account menu」弹出层 → 0.2.1-rc.3 起该按钮只剩 aria-label（英文 `Account menu`、中文 `账号菜单`）、且侧栏「More」菜单改为插件市场入口不再通向设置（冒烟脚本 openSettings 按 aria-label 查找并轮询关登录门，见 compat-contract §22）；host 勿直接访问 `ctx.profileContext`（旧宿主抛错）；见 compat-contract §12/§13）：9 个 `dsh.client.inject` 锚点取交集；升级 dsh 前先 `npm run check:anchors` 预检、`npm run check:engines` 校验准入声明与矩阵自洽，回归用 `npm run verify:dual`（默认 10 版锚点/双 typecheck + 9 核心隔离冒烟；--full 保留 28 版/25 核心历史集，核心用 `scripts/ensure-core.sh <版本>` 备于 /tmp/dshcore）；RPC 端点 schema 实证表见 docs/compat-contract.md §8（逐端点：session/list 用 `args._request`；session/create|prompt|cancel 用 `args.request`；settings/describe、llm/listProviders 不嵌字段；所有 /api/* 强制 args 信封）；2026-09-18 alpha 复核见 §9；0.1.7-rc.2/0.2.0-rc.x 复核见 §12；0.2.1-alpha.5/rc.2 复核见 §19；0.2.1-rc.3 复核见 §22；0.2.1-rc.4/0.2.2-alpha.2 复核见 §23；0.2.2-alpha.3 复核见 §25、0.2.2-rc.1 复核见 §26、0.2.2-rc.2 复核见 §27、0.2.2-rc.3 复核见 §28、0.2.2-rc.4 复核见 §29、0.2.2-rc.5 复核见 §30、0.2.3-alpha.2 复核见 §32（rc.2/rc.3/rc.4 L3 客户端全绿；alpha.3/rc.1 的客户端环境阻塞待补跑；矩阵历次随版本演进：0.7.36 定 9 版、0.7.39 仍为同矩阵产品修复、0.7.45 起收编 0.2.3-alpha.2 形成 10 版）。
 - **国际化（test/strings-coverage 守卫）**：用户可见文案只走词典 `strings.ts`，经 `i18n.ts` 接官方 `ctx.locale`（已测 0.1.1→0.2.0 版本线可用，切换即时生效，组件入口 `useLang()`，无服务回退 `<html lang>`）。host 不发自然语言：错误只发稳定码（`errors.ts` → 客户端 `errorText()`，绝不展示 `error` 原文）；LLM 提示词中/英两版（客户端 /toggle 上报 `lang`，缺省中文）；试听例句按音色语种；音色数据 `voice-catalog.ts` 单一来源、标签 `voice-labels.ts` 按语言生成；日志一律英文；插件名称/描述走 `locale/*.json`+`icon`。UI 文件新增中文字面量会被 AST 红线拦截。
 - **空闲续期口径（B-2，2026-10-23 行为口径）**：空闲退出不是「进语音模式满 N 分钟就退」。① `playing` / `turn=agent-speaking` / `running` 期间**续期**——长朗读、长工具回合不会中途被空闲退出切断（README 承诺）。
@@ -59,9 +59,8 @@ DSH 语音双工插件：进入语音模式 → 流式识别入草稿 → 静音
 
 | 键 | 默认 | 语义 |
 |---|---|---|
-| ttsEngine | edge | 朗读引擎 edge / vits / kokoro / openai / mimo（即时；openai 为自建或托管 `POST /v1/audio/speech`；mimo 为小米 `POST /v1/chat/completions`，**独立 mimoTts.apiKey**；两者失败均自动回退本地） |
-| kokoroModel | fp32 | Kokoro 精度 int8（109MB，CPU）/ fp32（311MB，音质更好）；即时切换，两档共用 103 音色 |
-| voice | Edge 小晓 | VITS 说话人名 / Kokoro sid 或中文名 / Edge ShortName / OpenAI 兼容引擎自由文本（即时） |
+| ttsEngine | edge | UI 中为本地模型、Edge 云端和 OpenAI 兼容。保存值为 kokoro（FP32）、edge、openai |
+| voice | Edge 小晓 | Kokoro 音色 / Edge ShortName / OpenAI 兼容音色 |
 | bargeInMode | detect | detect：探测本机原生 AEC，生效则自动打断，未生效则切换为 manual；manual 长按打断；auto 强制自动打断 |
 | echoGateDb | 6 | 打断要求 peak 高于 floor 此 dB；打不断降 3-4、噪音误打断升 8-10 |
 | interruptLevel | 0 | 确认帧数 3/2/1，越低越稳越慢 |
@@ -69,13 +68,12 @@ DSH 语音双工插件：进入语音模式 → 流式识别入草稿 → 静音
 | readAloud | tool | tool 由模型在语音会话中调用 speak / voice 自动朗读语音模式回复 / always 自动朗读当前可见会话的所有回复 / off 从不朗读 |
 | showStatusBar | true | PR #16：输入框上方语音状态条；关则状态只显于麦克风按钮（计时在按钮下方、提示在按钮旁） |
 | showCaptions | true | PR #16：朗读字幕浮层；关则不显示字幕 |
-| senseITN | true | 批 2 P0：SenseVoice 逆文本归一化（数字/日期规范化；默认开） |
 | openaiPreset | ''（手动） | E1 在线 TTS 预设 id（siliconflow-cosyvoice2 / siliconflow-fish / openrouter-openai / openai-official / groq-playai / selfhosted-kokoro / selfhosted-vllm）；选中后 baseUrl/model 按预设、**音色留空时回落预设音色**，key 走设置卡片 → `openaiTts.apiKeys[预设id]` → `openaiTts.apiKey`；真源 `src/tts-openai.ts` OPENAI_PRESETS，经 `GET /voice-mode/presets` 下发 |
 | openaiBaseUrl | ''（跟随预设/配置文件） | 在线 TTS 端点覆盖：设置卡片可直接填（不必改 profile YAML），优先级 设置 > 预设 > `openaiTts.baseUrl`；留空不覆盖 |
 | openaiModel | '' | 在线 TTS 模型名覆盖，优先级同上；配合「自定义（custom）」预设即可接任意 OpenAI 兼容平台 |
 | openaiApiKey | ''（回落配置文件） | 在线 TTS 的 key：设置卡片填写后存宿主 0600 设置文件，**不回传浏览器**（GET /settings 恒空串 + `keys.*` 布尔）；优先级 面板按预设key > 设置全局key > `openaiTts.apiKeys[预设]` > `openaiTts.apiKey`；`POST /settings {clearSecrets:[…]}` 清除 |
 | openaiApiKeys | {}（全未配） | Q2 Key 跟预设走：面板按预设 id 存的 key 表（`{预设id: key}`）；选中哪个预设用哪把，互不干扰；空条目回落全局 key；**只回布尔表、不回传明文**（`keys.openaiApiKeys`） |
-| mimoApiKey | ''（回落配置文件） | 小米 MiMo 的 key（`api-key` 头），UI 填写后存宿主 0600；留空回落 `mimoTts.apiKey`；同样不回传 |
+| mimoApiKey | '' | 旧版配置兼容字段，保留在本机，升级后不参与朗读 |
 | asrReplacements | [] | P1-3 用户纠错词表 `[{from:[听错写法],to:想要写法}]`（≤200 条 / ≤12KB UTF-8）：转写后统一改写（中间结果+定稿），命中计数经 /models/status.replacements 暴露；与 PR #68 文本层引擎复用 |
 | captionFontSize | 0 | 批 3 P0：字幕字号档位 0=12px/1=14px/2=18px/3=24px（默认 0 与现状字节等价） |
 | captionMaxWidth | 1 | 批 3 P0：字幕宽度档位 0=50vw/1=70vw/2=90vw；视口 <686px 窄于 480px、≈686px 接近、>686px 宽于 480px |
@@ -83,14 +81,15 @@ DSH 语音双工插件：进入语音模式 → 流式识别入草稿 → 静音
 | bargeInSalvage | true | Issue #15 批 1 / ADR-0012：打断语音抢救。播放期预录 2s 环，hardBreak 时把「语音起始前 250ms」起的音频并入新段（修打断吃句）；关=回退丢句（外放无 AEC 环境逃生口） |
 | llmCorrect | false | Issue #15 批 4：发送前 LLM 纠错（只改错别字/同音字/标点，复用宿主模型；失败回退原文）。默认关 |
 | yieldMs | 1500 | 让位窗口时长（500-3000） |
-| rate | 1.1 | 朗读语速倍率（0.5–2.0，即时）；MiMo 无 speed 字段，译成自然语言风格指令 |
+| rate | 1.1 | 朗读语速倍率（0.5–2.0，即时） |
 | idleTimeoutMinutes | 5 | 无活动自动退出语音模式（朗读计为活动） |
 | modelHost | ''（官方源） | 模型下载源，国内可填 `https://hf-mirror.com`；允许自定义需 `allowCustomModelHost` |
 | autoSend | true | 定稿后自动发送（关=只填输入框不发送） |
 | autoSendDelayMs | 20 | 定稿后的自动发送等待（毫秒，0–5000），下次进入语音模式生效 |
 | composerShortcut | Alt+Enter | 光标在输入框时切语音模式的快捷键；留空=禁用；不插入换行 |
 | spokenFormat | true | 朗读前把 Markdown/代码块等转成口语化文本 |
-| senseVoice | true | 是否启用 SenseVoice 定稿通道（关则只用流式 zipformer） |
+| asrModel | qwen3-asr-1.7b | 可选 qwen3-asr（0.6B），重新进入语音模式生效，无需重启宿主 |
+| retranscribe | false | 是否用当前型号在句末重新识别整段音频 |
 | wakeWord | '' | 唤醒词（留空关闭，只在 toggle 模式下使用） |
 | toolBeep | false | 工具调用提示音（AI 调工具时轻响，避免误以为卡住） |
 
@@ -101,7 +100,7 @@ DSH 语音双工插件：进入语音模式 → 流式识别入草稿 → 静音
 `localStorage.setItem('dsh-voice-mode.telemetry','1')` 后刷新 → `[dsh-voice] <event> {json}` 控制台日志 + 状态条诊断行（delay/floor/resid/peak）。`build=<git短哈希>` 确认版本。
 
 延迟埋点链（状态条逐段耗时，2026-11-03 补 final-ready）：**说完 → 端点 → 提交 → 定稿就绪 → 首Token → 首句 → 首chunk → 首音**。
-「提交→定稿就绪」是宿主定稿耗时（zipformer 尾垫 + SenseVoice 整段重译，关键路径会等 SenseVoice，上限 20s）。「定稿就绪→首Token」包括草稿到发送的等待、提交和 LLM 首 token（toggle 模式的发送窗默认 20ms，hold 模式松手跳过发送窗）。
+「提交→定稿就绪」是宿主定稿耗时（Qwen 流式收尾和可选的整段复识，合计上限 20s）。「定稿就绪→首Token」包括草稿到发送的等待、提交和 LLM 首 token（toggle 模式的发送窗默认 20ms，hold 模式松手跳过发送窗）。
 埋点只在开启时记录；旧轮迟到事件按轮次丢弃，不跨轮混算。
 
 ## 已知待办（短期，做完即删；历史批次队列归档于 docs/archive/plans/implementation-plan-2026-09-14.md）
@@ -126,4 +125,4 @@ DSH 语音双工插件：进入语音模式 → 流式识别入草稿 → 静音
 
 ## 关键源文件
 
-src/asr.ts（采集/门控/打断引擎）· fixture-recorder.ts（真机录制，默认关）· client.tsx（播放/参考池/手势/UI）· mic-gesture.ts（麦克风按钮纯判定：快捷键与编辑撞车让位 / 进出语音节流 / once 回复读完判据；无 DOM 依赖，PR #16 新增）· aec.ts（NLMS）· asr-host.ts（host ASR/检测通道）· index.ts（路由/SSE/owner）· tts-local.ts（本地 TTS VITS/Kokoro + 精度）· tts-queue.ts（逐会话队列/epoch 打断）· engine-kind.ts（**引擎种类单一真源**：清单 + 云端/本地/第三方判别 + 双语例句判据；加新引擎只改此处）· tts-openai.ts（OpenAI 兼容引擎 + 7 预设表，经 `/presets` 下发）· tts-mimo.ts（小米 MiMo 引擎，独立 key/冷却回退）· asr-replacements.ts（纠错词表 replacer + 体积口径）· settings-form.tsx（设置面板）；tts-runtime.ts（Electron 宿主下 Kokoro 子进程的真 Node 选择，ADR-0011 后续）· settings-store.ts / settings-http-scope.ts（≥0.1.7 设置自持久化，ADR-0009）· i18n.ts / strings.ts / error-text.ts / errors.ts（国际化，ADR-0010）。测试装置：scripts/smoke-runtime.sh（已安装形态/Electron 宿主/桌面外壳 DSHVM_ELECTRON/语音链路 DSHVM_VOICE_CHAIN）、scripts/full-e2e.sh（DSHVM_VOICE_LOOP 真 LLM 闭环）、scripts/verify-install.sh（安装门禁）；test/host-hardening.test.mjs（/models/retry 仅同源 POST、模型树路径校验、错误原文不下行的守卫）
+src/asr.ts（采集/门控/打断引擎）· fixture-recorder.ts（真机录制，默认关）· client.tsx（播放/参考池/手势/UI）· mic-gesture.ts（麦克风按钮纯判定：快捷键与编辑撞车让位 / 进出语音节流 / once 回复读完判据；无 DOM 依赖，PR #16 新增）· aec.ts（NLMS）· asr-host.ts（host ASR/检测通道）· index.ts（路由/SSE/owner）· tts-local.ts（Kokoro FP32）· tts-queue.ts（逐会话队列/epoch 打断）· engine-kind.ts（**引擎种类单一真源**：清单 + 云端/本地/第三方判别 + 双语例句判据；加新引擎只改此处）· tts-openai.ts（OpenAI 兼容引擎 + 7 预设表，经 `/presets` 下发）· asr-replacements.ts（纠错词表 replacer + 体积口径）· settings-form.tsx（设置面板）；tts-runtime.ts（Electron 宿主下 Kokoro 子进程的真 Node 选择，ADR-0011 后续）· settings-store.ts / settings-http-scope.ts（≥0.1.7 设置自持久化，ADR-0009）· i18n.ts / strings.ts / error-text.ts / errors.ts（国际化，ADR-0010）。测试装置：scripts/smoke-runtime.sh（已安装形态/Electron 宿主/桌面外壳 DSHVM_ELECTRON/语音链路 DSHVM_VOICE_CHAIN）、scripts/full-e2e.sh（DSHVM_VOICE_LOOP 真 LLM 闭环）、scripts/verify-install.sh（安装门禁）；test/host-hardening.test.mjs（/models/retry 仅同源 POST、模型树路径校验、错误原文不下行的守卫）

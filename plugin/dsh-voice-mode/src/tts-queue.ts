@@ -2,11 +2,11 @@
  * 逐会话 TTS 队列：串行合成 + SSE 广播。
  *
  * 合成引擎抽象为 TtsEngine 接口——EdgeTtsEngine（微软云端 Edge TTS）与本地
- * VITS/Kokoro（tts-local.ts）都实现同一接口，队列/分句/打断/退避逻辑完全复用。
+ * Kokoro（tts-local.ts）也实现同一接口，队列/分句/打断/退避逻辑完全复用。
  *
  * 分块转发协议（P1-1，与 client 拼帧兼容）：引擎整句合成得到 Buffer 后，pump
  * 以「单个 chunk + final 帧」下发——Edge 与本地引擎统一走同一协议，客户端按句
- * 拼帧解码起播（本地 VITS/Kokoro 为单 chunk WAV，Edge 为单 chunk MP3）。
+ * 拼帧解码起播（本地 Kokoro 为单 chunk WAV，Edge 为单 chunk MP3）。
  *
  * 打断（Q2/Q8）：cancel() 提升会话 epoch——积压句子全弃，合成中句子在下一
  * chunk 到达时被丢弃，实现真正的静音。
@@ -18,7 +18,7 @@ import type { TtsEngineKind } from './engine-kind.ts'
 
 /** 合成引擎统一接口（云端/本地实现互替）。 */
 export interface TtsEngine {
-  /** 产出音频的 MIME（audio/mpeg = Edge；audio/wav = 本地 VITS/Kokoro）。 */
+  /** 产出音频的 MIME（audio/mpeg = Edge；audio/wav = 本地 Kokoro）。 */
   readonly mime: string
   /** 热更新音色/语速（设置变更即时生效）。 */
   updateVoice(voice: string, rate?: number): void
@@ -390,7 +390,7 @@ export class TtsQueue {
    * 「单句合成重试间的 sleep」），且 sleep 由 retrySleep 统一创建、落定即自摘。
    * 不持句柄的后果：close 落进 400/800ms sleep 窗口时，该 timer 仍会走完——
    * 残留一个 ref'd Timeout 拖住事件循环 ≤800ms（同型反模式家族第 5 处，
-   * 前三处：asr-host senseP、listEdgeVoices、warmupSense；第四处 backoffTimers）。
+   * 同类路径：ASR 预热、listEdgeVoices 和 backoffTimers）。
    */
   private readonly retryTimers = new Set<{ timer: ReturnType<typeof setTimeout>; resolve: () => void }>()
 

@@ -17,6 +17,7 @@ export interface PendingField {
 }
 
 export const NEXT_ENTRY_FIELD_SPECS: readonly PendingField[] = [
+  { key: 'asrModel', label: 'asrModelLabel' },
   { key: 'interruptLevel', label: 'interruptLevelLabel' },
   { key: 'bargeInMode', label: 'bargeInModeLabel' },
   { key: 'echoGateDb', label: 'echoGateDbLabel' },

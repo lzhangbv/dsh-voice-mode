@@ -77,9 +77,8 @@ export function mimoSpeedInstruction(rate: number): string {
 }
 
 export function previewSample(engine: TtsEngineKind, voice: string): string {
-  // 双语判据收敛在 engine-kind（edge 例外：按音色语种选例句；vits 纯中文）。
+  // 双语判据收敛在 engine-kind（edge 例外：按音色语种选例句）。
   if (usesBilingualSample(engine)) return `${SAMPLE_ZH}${SAMPLE_EN}`
-  if (engine === 'vits') return SAMPLE_ZH
   const m = /^([a-z]{2,3})-/i.exec(voice)
   return (m && SAMPLE_BY_LANG[m[1].toLowerCase()]) || SAMPLE_EN
 }

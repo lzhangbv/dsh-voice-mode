@@ -18,8 +18,8 @@ export async function voiceHost({ readAloud = 'always', conditionalTools = true 
       toStream(text) { const jobs = globalThis.__voiceJobs; return { audioStream: (async function*() {
         await new Promise(resolve => jobs.push({ text, resolve })); yield Buffer.from([255,251,144,0]);
       })() } } }`,
-    'asr-host.ts': `export function createAsrRuntime() { return { modelStatus: () => ({asr:{ready:false},vad:{ready:false},sense:{enabled:false,ready:false}}), warmup(){}, warmupSense(){}, reset(){}, dispose(){}, markStale(){} } } export function handleAsrRequest(){}`,
-    'tts-local.ts': `export function createSherpaVitsEngine(){} export function createSherpaKokoroEngine(){} export const TTS_MODEL_REPO=''; export function kokoroModelDir(){return ''}`,
+    'asr-host.ts': `export function createAsrRuntime() { return { modelStatus: () => ({asr:{ready:false},vad:{ready:false},sense:{enabled:false,ready:false}}), warmup(){}, warmupAsr(){}, releaseUnusedQwen(){}, reset(){}, dispose(){} } } export function handleAsrRequest(){}`,
+    'tts-local.ts': `export function createSherpaVitsEngine(){} export function createSherpaKokoroEngine(){} export const TTS_MODEL_REPO=''; export const KOKORO_MODEL_DIR_FP32 = 'kokoro-fp32'`,
     'settings-store.ts': `export function readOverrides(){return {values:{}}} export function readLegacyVoiceSettings(){return {}} export function pickKnownKeys(o){return o??{}} export function settingsFilePath(){return ''} export function unknownKeys(){return []} export function writeOverrides(){}`,
   }
   const outfile = join(tmp, 'host.mjs')

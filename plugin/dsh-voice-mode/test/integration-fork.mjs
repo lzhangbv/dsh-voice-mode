@@ -21,7 +21,7 @@ const check = (name, cond, detail = '') => {
 // --- 假 Context ---
 const routes = new Map()
 const settingsValue = {
-  ttsEngine: 'vits',
+  ttsEngine: 'kokoro',
   voice: 'suyingxue',
   rate: 1.0,
   interruptLevel: 0,
@@ -80,7 +80,7 @@ plugin.apply(fakeCtx, {
   enabled: true,
   cacheDir: CACHE,
   modelHost: 'https://hf-mirror.com',
-  ttsEngine: 'vits',
+  ttsEngine: 'kokoro',
   allowLan: false,
   allowCustomModelHost: false,
   voice: 'suyingxue',
@@ -183,7 +183,7 @@ async function awaitRes(res, ms = 2000) {
   Date.now = () => now
   const toggle = (on) => awaitRes(get('/voice-mode/toggle', makeReq({
     body: JSON.stringify({ sessionId: 'live-1', on }),
-  })), 7000) // warmupSense 上限 5s，旧 2s 等待可能在响应完成前误报。
+  })), 7000) // warmupAsr 上限 5s，旧 2s 等待可能在响应完成前误报。
   try {
     const first = await toggle(true)
     check('known session enters voice mode (200)', first.statusCode === 200, `status=${first.statusCode} body=${first.body}`)
@@ -249,12 +249,12 @@ async function awaitRes(res, ms = 2000) {
     cfg.ttsEngine === 'edge' && cfg.audioMime === 'audio/mpeg',
     `ttsEngine=${cfg.ttsEngine} audioMime=${cfg.audioMime}`,
   )
-  fakeCtx.triggerSettings({ ttsEngine: 'vits' })
+  fakeCtx.triggerSettings({ ttsEngine: 'kokoro' })
   const res2 = await awaitRes(get('/voice-mode/config', makeReq({ method: 'GET' })))
   const cfg2 = JSON.parse(res2.body)
   check(
     'engine hot-switch back to vits',
-    cfg2.ttsEngine === 'vits' && cfg2.audioMime === 'audio/wav',
+    cfg2.ttsEngine === 'kokoro' && cfg2.audioMime === 'audio/wav',
     `ttsEngine=${cfg2.ttsEngine} audioMime=${cfg2.audioMime}`,
   )
 }

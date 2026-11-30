@@ -886,7 +886,7 @@ export function createAsrEngine(config: AsrConfig, sessionId: string): AsrEngine
         const body = useFull ? (sliceChunks(recoverySegment, 0).buffer as ArrayBuffer) : (samples.buffer as ArrayBuffer)
         let res: Response
         try {
-          res = await fetch(asrUrl(true, off, epochSnapshot), { signal: AbortSignal.timeout(25000), // Issue #15 批 4：对齐 host SenseVoice race 上限 20s（asr-host.ts:598-606）——原 10s 必触发一次空转重试
+          res = await fetch(asrUrl(true, off, epochSnapshot), { signal: AbortSignal.timeout(25000), // 宿主定稿预算 20s，留出网络余量。
             method: 'POST',
             headers: { 'content-type': 'application/octet-stream' },
             body,
@@ -911,7 +911,7 @@ export function createAsrEngine(config: AsrConfig, sessionId: string): AsrEngine
               }
               try {
                 resolve(
-                  await fetch(asrUrl(true, off, epochSnapshot), { signal: AbortSignal.timeout(25000), // Issue #15 批 4：对齐 host SenseVoice race 上限 20s（asr-host.ts:598-606）——原 10s 必触发一次空转重试
+                  await fetch(asrUrl(true, off, epochSnapshot), { signal: AbortSignal.timeout(25000), // 宿主定稿预算 20s，留出网络余量。
                     method: 'POST',
                     headers: { 'content-type': 'application/octet-stream' },
                     body,
@@ -966,7 +966,7 @@ export function createAsrEngine(config: AsrConfig, sessionId: string): AsrEngine
             // I2 修复：re-enter 已 asr.reset 清空 host 流，从 0 全量重发（恢复段引用），
             // 否则 host 只收到尾巴、定稿缺前半句（确定性丢首段）。
             try {
-              res = await fetch(asrUrl(true, 0, epochSnapshot), { signal: AbortSignal.timeout(25000), // Issue #15 批 4：对齐 host SenseVoice race 上限 20s（asr-host.ts:598-606）——原 10s 必触发一次空转重试
+              res = await fetch(asrUrl(true, 0, epochSnapshot), { signal: AbortSignal.timeout(25000), // 宿主定稿预算 20s，留出网络余量。
                 method: 'POST',
                 headers: { 'content-type': 'application/octet-stream' },
                 body: sliceChunks(recoverySegment, 0).buffer as ArrayBuffer,
@@ -1016,11 +1016,7 @@ export function createAsrEngine(config: AsrConfig, sessionId: string): AsrEngine
         }
         // P1-5+：定稿就绪边界（final-ready）。
         //
-        // 「submitted」= 定稿**上传发起**；「final-ready」= 定稿**文本可用**。两者之间
-        // 是宿主定稿耗时——zipformer 尾垫定稿与 SenseVoice 整段重译并行计算，但关键路径
-        // 会等 SenseVoice（asr-host.ts `finalizeP` 末尾 `await senseP`，上限 20s），
-        // 所以这一段可能从亚秒级一直到 20s 量级。不补这个边界，宿主定稿与随后的
-        // LLM 首 token 会被并进同一区间，无法定位慢在哪一层（长段定稿实测解码 20.7s）。
+        // 「submitted」是上传发起，「final-ready」是流式收尾及可选复识完成。
         //
         // 轮次守卫：新一轮「说完」已发生（telemetryRound 前进）→ 丢弃本轮迟到事件，
         // 否则会污染新一轮的链（链在 'utterance-end' 时被清空）。
@@ -1107,7 +1103,7 @@ export function createAsrEngine(config: AsrConfig, sessionId: string): AsrEngine
       prePad = []; return
     }
     // 跨平台守卫：Safari 等浏览器会忽略 AudioContext({sampleRate}) 选项，
-    // 实际按 44.1k/48k 输出。非 16k 时先线性重采样，保证 host zipformer2
+    // 实际按 44.1k/48k 输出。非 16k 时先线性重采样，保证宿主
     // 始终收到 16k PCM（避免识别错乱）。
     let data = ctxRate !== SAMPLE_RATE ? resampleLinear(raw, ctxRate, SAMPLE_RATE) : raw
     if (data.length === 0) return
