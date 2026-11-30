@@ -56,7 +56,7 @@ t('全仓不再手写引擎联合类型（一律 TtsEngineKind）', () => {
 t('客户端设置卡不再手写引擎级联（改用 asTtsEngineKind / ENGINE_NAME_KEY）', () => {
   const sf = read('../src/settings-form.tsx')
   assert.ok(!/'edge' \| 'vits' \| 'kokoro'/.test(sf), 'settings-form 仍有手写引擎联合类型')
-  assert.ok(sf.includes('asTtsEngineKind(value.ttsEngine)'))
+  assert.ok(sf.includes('asTtsEngineKind(value.ttsEngine ?? DEFAULT_TTS_ENGINE)'))
   assert.ok(!/eng === 'edge' \|\| eng === 'openai'/.test(read('../src/client.tsx')), 'client 仍有手写云端级联')
 })
 
