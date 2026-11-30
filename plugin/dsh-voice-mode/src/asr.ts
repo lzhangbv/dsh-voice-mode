@@ -101,6 +101,8 @@ export interface AsrConfig {
   /** I-18：裸播放态（不含回声尾音宽限）。预录环/抢救种子以它划句边界——isPlaying 含 400ms+
    *  尾窗，尾窗内下句续播使其恒真、无句边界，陈旧种子跨句存活。缺省回退 isPlaying。 */
   isPlayingRaw?: () => boolean
+  /** 播放每次开始或停止时递增，用于识别迟到的检测结果。 */
+  playbackEpoch?: () => number
   /** 服务端 Silero VAD 帧级语音检测（partial 与播放期 vadOnly 检测响应下行；打断根治：客户端据此驱动打断，替代 RMS 能量快路径）。 */
   onIsSpeech?: (speech: boolean | undefined) => void
   /** 403 会话过期回调：host 端活跃会话已变更（如被抢占/让出），返回 true 表示已恢复。 */
@@ -128,6 +130,7 @@ export interface AsrConfig {
 export interface SegmentMeta {
   /** true = 强制发送触发；flushed = 切标签页/切会话被动收口触发（只落草稿或暂存，不自动发送）。 */
   force?: boolean; flushed?: boolean
+  speechConfirmed?: boolean
 }
 
 export interface AsrEngine {
@@ -158,7 +161,7 @@ export interface AsrEngine {
   /** 定稿文本（段结束/强制发送后）。 */
   readonly onSegment: (fn: (text: string, meta?: SegmentMeta) => void) => () => void
   /** 实时字幕（partial，仅预览）。 */
-  readonly onPartial: (fn: (text: string) => void) => () => void
+  readonly onPartial: (fn: (text: string, meta?: SegmentMeta) => void) => () => void
   readonly onState: (fn: (s: AsrState) => void) => () => void
   readonly onError: (fn: (msg: string) => void) => () => void
   /** Issue #15 批 7：瞬态提示通道（连败计数达阈值的识别通道异常等可自愈场景）。
@@ -215,7 +218,7 @@ export function createAsrEngine(config: AsrConfig, sessionId: string): AsrEngine
     }
   }
   const transcriptListeners = new Set<(text: string, meta?: SegmentMeta) => void>()
-  const partialListeners = new Set<(text: string) => void>()
+  const partialListeners = new Set<(text: string, meta?: SegmentMeta) => void>()
   // Issue #15 批 7：瞬态提示监听（onNotice）。
   const noticeListeners = new Set<(key: string) => void>()
   const levelListeners = new Set<(level: number) => void>()
@@ -316,6 +319,7 @@ export function createAsrEngine(config: AsrConfig, sessionId: string): AsrEngine
   /** 检测通道代际：每次重置（弃段/退出/进入/新段开始）递增，作废在途 vadOnly 响应，
    *  防「重置后旧响应推进 detectSent 水位」的毒化竞态（对抗审查 Important#1）。 */
   let detectGeneration = 0
+  let detectPlaybackEpoch: number | undefined
   // --- Issue #15 批 1（ADR-0012）：播放期预录环（打断抢救）---
   /** 打断抢救总闸（默认开=I10 有意豁免；false=关回退丢句现状）。 */
   const salvageEnabled = config.bargeInSalvage !== false
@@ -469,6 +473,7 @@ export function createAsrEngine(config: AsrConfig, sessionId: string): AsrEngine
     if (total - from <= 0) return
     const samples = sliceSince(from)
     const epoch = segmentEpoch
+    const playbackEpoch = config.playbackEpoch?.()
     partialInFlight = true
     try {
       // I1：partial 是唯一无 AbortSignal.timeout 的上行通道（对照 detect/reset 5s、
@@ -561,7 +566,7 @@ export function createAsrEngine(config: AsrConfig, sessionId: string): AsrEngine
         if (res.status !== 202 && ++partialFailStreak >= 3) emit(noticeListeners, 'partialFail')
         return
       }
-      const out = (await res.json()) as { text?: string; endpoint?: boolean; isSpeech?: boolean }
+      const out = (await res.json()) as { text?: string; endpoint?: boolean; isSpeech?: boolean; speechConfirmed?: boolean }
       if (epoch !== segmentEpoch || !active) return
       // 唤醒词门：wake 待机态下 partial 只用于匹配，命中 → 转入聆听（**不丢段**）。
       if (state === 'wake' && wakeEnabled) {
@@ -596,13 +601,15 @@ export function createAsrEngine(config: AsrConfig, sessionId: string): AsrEngine
       // 打断根治：服务端 Silero VAD 帧级检测结果下行，客户端据此驱动打断
       // （替代 RMS 能量快路径）；仅非 final 响应携带，undefined 表示本次无 VAD 信息。
       // Issue #15 R15-5：经 deliverIsSpeech 交付（带门控询问作用域）。
-      if (out.isSpeech !== undefined) deliverIsSpeech(out.isSpeech)
+      if (out.isSpeech !== undefined && !(config.isPlayingRaw?.() ?? config.isPlaying?.())) deliverIsSpeech(out.isSpeech)
       // 同步重入守卫：deliverIsSpeech 内若已触发 hardBreak/discardSegment/stop，立刻收手。
       if (epoch !== segmentEpoch || !active) return
       if (state === 'loading-model') setState('speech')
       // 唤醒后（wakeConsumed）实时字幕同样剥掉词头：字幕与「实际会发出的内容」保持一致
       // （待机期的字幕不剥——那正是「它听到了什么」的诊断反馈）。
-      emit(partialListeners, wakeConsumed ? stripWakePrefix(out.text ?? '', wakeWord) : (out.text ?? ''))
+      emit(partialListeners, wakeConsumed ? stripWakePrefix(out.text ?? '', wakeWord) : (out.text ?? ''), {
+        speechConfirmed: out.speechConfirmed,
+      })
       // 批 5 / ADR-0008 Phase 1：backchannel 软让位。I2 保护：仅在「朗读期 + 已开口」下才判——
       //   朗读期（config.isPlaying()）= TTS 在播；speechActive = 本地检测已开口（避免用户自言自语被误让位）。
       //   partial 文本归一化后整段匹配词表，命中 → 触发 onBackchannel（client 侧 skipAudio + 1.5s hold 丢帧）。
@@ -611,6 +618,7 @@ export function createAsrEngine(config: AsrConfig, sessionId: string): AsrEngine
       // matchBackchannel 含归一化 + Set 查找，partial 100ms 节拍下 1% CPU/朗读期）
       if (
         config.backchannelYield !== false &&  // 默认 true（I10 豁免）；显式 false 时跳过
+        playbackEpoch === config.playbackEpoch?.() &&
         speechActive &&
         (config.isPlaying?.() ?? false) &&
         matchBackchannel(out.text ?? '')
@@ -660,6 +668,7 @@ export function createAsrEngine(config: AsrConfig, sessionId: string): AsrEngine
     const samples = sliceChunks(detectChunks, detectSent)
     const epoch = segmentEpoch
     const gen = detectGeneration
+    const playbackEpoch = config.playbackEpoch?.()
     detectInFlight = true
     // fixture 录制：分离「往返耗时」与「客户端没排上」——停顿归因的唯一依据。
     const sentAt = Date.now()
@@ -667,7 +676,8 @@ export function createAsrEngine(config: AsrConfig, sessionId: string): AsrEngine
     const reqBodyStartWall = sentAt - (samples.length / SAMPLE_RATE) * 1000
     let rttMs = -1
     try {
-      const res = await fetch(asrUrl(false, detectSent, epoch) + '&vadOnly=1', {
+      const playbackQuery = playbackEpoch === undefined ? '' : `&playbackEpoch=${playbackEpoch}`
+      const res = await fetch(asrUrl(false, detectSent, epoch) + '&vadOnly=1' + playbackQuery, {
         method: 'POST',
         headers: { 'content-type': 'application/octet-stream' },
         body: samples.buffer as ArrayBuffer,
@@ -692,7 +702,8 @@ export function createAsrEngine(config: AsrConfig, sessionId: string): AsrEngine
       // I-18 双守卫：响应时须处于裸播放，且请求体整段在本次裸播放起点之后——尾窗内
       // （isPlaying 真、raw 假）或跨句的陈旧检测不得锁种子（否则 AI 声并入用户消息）。
       const rawNow = config.isPlayingRaw ? config.isPlayingRaw() : (config.isPlaying?.() ?? false)
-      if (out.isSpeech === true && preRollSeedWall === null && rawNow && reqBodyStartWall >= rawPlayingSinceWall) {
+      const samePlayback = playbackEpoch === undefined || (rawNow && playbackEpoch === config.playbackEpoch?.())
+      if (samePlayback && out.isSpeech === true && preRollSeedWall === null && rawNow && reqBodyStartWall >= rawPlayingSinceWall) {
         preRollSeedWall = reqBodyStartWall - 250
       }
       // 先推进检测水位再交付 onIsSpeech：deliverIsSpeech 内触发 hardBreak 会同步调用
@@ -704,7 +715,7 @@ export function createAsrEngine(config: AsrConfig, sessionId: string): AsrEngine
         detectSent -= detectChunks[0].length
         detectChunks.shift()
       }
-      if (out.isSpeech !== undefined) deliverIsSpeech(out.isSpeech)
+      if (samePlayback && out.isSpeech !== undefined) deliverIsSpeech(out.isSpeech)
     } catch {
       // 超时/网络波动：未推进水位，下一拍重传；Issue #15 批 7：连续 3 次才提示
       // （打断检测通道持续断 = 打断失效，用户该知道）。
@@ -988,7 +999,7 @@ export function createAsrEngine(config: AsrConfig, sessionId: string): AsrEngine
           continue
         }
         // 容错：网关/宿主偶发 5xx 或响应非 JSON 时，不打断状态机也不误报——重试。
-        let out: { text?: string }
+        let out: { text?: string; speechConfirmed?: boolean }
         try {
           out = (await res.json()) as { text?: string }
         } catch {
@@ -1049,6 +1060,7 @@ export function createAsrEngine(config: AsrConfig, sessionId: string): AsrEngine
           // B1 补充：裁头提示只在真的产出文本时发——413/弃段/空文本时发提示会误导
           //（用户被告知「只识别最后一段」，却根本没收到文本）。
           if (wasHoldTrimmed) emit(noticeListeners, 'holdTrimmedNotice')
+          if (out.speechConfirmed !== undefined) meta.speechConfirmed = out.speechConfirmed
           settle({ text: finalText, meta })
         } else {
           // 空文本：不得 emit，但必须落定该序号——否则保序游标被卡，后续定稿永不发射。
@@ -1145,6 +1157,14 @@ export function createAsrEngine(config: AsrConfig, sessionId: string): AsrEngine
     // 打断根治：播放窗口（含尾音宽限）内，AEC 后帧同时进入检测通道（vadOnly 上行）。
     // hold 有明确意图路径（segment 正常累积、partial 上行）。
     const rawNow = config.isPlayingRaw ? config.isPlayingRaw() : playingNow
+    const playbackEpoch = config.playbackEpoch?.()
+    const playbackChanged = playbackEpoch !== detectPlaybackEpoch
+    if (playbackChanged) {
+      detectPlaybackEpoch = playbackEpoch
+      detectChunks = []
+      detectSent = 0
+      detectGeneration++
+    }
     // 回声地板：慢均值跟踪，仅在「纯回声期」更新（playingNow 且残差未明显高于地板）。
     // 关键：句间停顿（playingNow=false）不更新也不清空——地板保持在上一次回声水平，
     // 避免塌到 0（实测 floor=0.0000 自打断的根因，是 min-tracking + 非播放清空的回归）。
@@ -1215,7 +1235,7 @@ export function createAsrEngine(config: AsrConfig, sessionId: string): AsrEngine
     // →用户打断」下 seek 判据全部落空→抢救静默失效（回退 issue 原症状）；backchannel
     // 让位恢复播放后（gap≈1.5s）还会反向切句首（审查 B1，跨窗台架用例锁定）。
     // I-18：边沿改按裸播放态，且下降沿同样清（句间/尾窗内的环与种子不得跨句）。
-    if (rawNow !== wasPlaying) {
+    if (rawNow !== wasPlaying || playbackChanged) {
       wasPlaying = rawNow
       if (rawNow) rawPlayingSinceWall = Date.now() - durationMs // 本帧音频起点
       preRollSeedWall = null

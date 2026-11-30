@@ -141,7 +141,9 @@ t('wiring（审查 I-2 + R2 I-2）：在途标记置位点在 runSubmit（提交
 t('wiring：onSegment 用 composeDraft 替换 partial 尾（double-append 防护）', () => {
   const idx = clientSrc.indexOf('engine.onSegment(')
   assert.ok(idx >= 0, '缺 onSegment')
-  const window = clientSrc.slice(idx, idx + 2000)
+  const end = clientSrc.indexOf("bus.setUi({ state: 'idle', micMuted: false", idx)
+  assert.ok(end > idx, '缺 onSegment 之后的收音初始化')
+  const window = clientSrc.slice(idx, end)
   assert.ok(window.includes('composeDraft('), 'onSegment 未走 composeDraft')
   assert.ok(window.includes('lastPartialRef.current = \'\'') || window.includes("lastPartialRef.current = ''"), 'onSegment 未清 partial 尾记录')
 })

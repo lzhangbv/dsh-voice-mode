@@ -17,7 +17,7 @@
 | `peakDecay` 基数 | 0.9 per 64ms | `src/asr.ts:1021`（历史时点快照） |
 | `floorAlpha` 基数 | 0.98 per 64ms | `src/asr.ts:1022`（历史时点快照） |
 | `SPEECH_RMS` | 0.015 | `src/asr.ts:169`（历史时点快照） |
-| `VAD_CONTINUE_RMS` | 0.02 | `src/asr-host.ts:197` |
+| `VAD_CONTINUE_RMS` | 0.02 | `src/asr-host.ts:203` |
 | `MIN_SPEECH_MS` | 250 | `src/asr.ts:174`（历史时点快照） |
 | 确认窗口 | 800 / 350 / 200ms（连词/长句/短句；另有「无新实词 ≥400ms」提前判完） | src/asr-host.ts（原锚 174-177）（+ :573-585 提前判完分支；原写 :529 现为 `}`、`:546-563` 为 2026-10-21 前快照，已随 R15 各批重写漂移） |
 | delay 置信门 | peak > 0.5 | `src/client.tsx` 的 `est.peak > 0.5` 置信门（原写 :856-859 落在 P1-5 延迟埋点 `telemetryStages`、`:988-991` 为 2026-10-21 前快照，已随 R15 各批重写漂移） |
@@ -49,7 +49,7 @@
 | delay 置信门 0.5 | `src/client.tsx` 的 `est.peak > 0.5` | ⚠️ 仅间接（经 `playingTailUntil` 影响播放态） |
 | 检测 VAD 0.35 | `src/asr-host.ts:441`（`newVad(vadPath, 0.35)`） | ❌ host 侧，需独立重放脚本 |
 | 端点 VAD 0.5 | `src/asr-host.ts:423`（`seg.vad = newVad(vadPath, 0.5, silenceMs() / 1000)`） | ❌ |
-| `VAD_CONTINUE_RMS` 0.02 | `src/asr-host.ts:197` | ❌ |
+| `VAD_CONTINUE_RMS` 0.02 | `src/asr-host.ts:203` | ❌ |
 | 确认窗口 800/350/200 | `src/asr-host.ts:200-203`（`CONFIRM_CONJUNCTION_MS` / `CONFIRM_LONG_SENTENCE_MS` / `CONFIRM_MIN_MS`） | ❌ |
 
 即：**第一批覆盖 5 个，阶段二 +2，host 侧 4 个需要另一条重放路径**（依赖 `sherpa-onnx` + 模型下载）。

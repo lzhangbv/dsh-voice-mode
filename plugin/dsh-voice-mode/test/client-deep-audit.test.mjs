@@ -19,6 +19,70 @@ export const createElement = (...a) => globalThis.__micHooks.createElement(...a)
 export const Fragment = 'fragment';
 `
 
+test('Playback windows use fresh interrupt counts and unconfirmed transcripts cannot enter auto-send', async () => {
+  const renderer = micRenderer()
+  const client = await voiceClient({ react: reactStub, 'asr.ts': asrStub })
+  const boot = { ...client.bus.ui.boot, mode: 'toggle', bargeInMode: 'auto', interruptLevel: 0, autoSendDelayMs: 20 }
+  const fetch = globalThis.fetch
+  globalThis.fetch = (url, init) => String(url).endsWith('/config')
+    ? Promise.resolve({ ok: true, json: async () => boot })
+    : fetch(url, init)
+  let draft = ''
+  const submissions = []
+  try {
+    await renderer.mount(() => client.MicButton({
+      bus: client.bus,
+      sessionId: 's1',
+      useSession: select => select({ running: false }),
+      useInput: select => select({ draft, phase: 'idle' }),
+      inputActions: { setDraft(value) { draft = value }, submit() { submissions.push(draft); draft = '' } },
+    }))
+    renderer.button().props.onClick({ detail: 1 })
+    await renderer.flush()
+    const mic = globalThis.__micEngine
+    client.audio('s1', 1)
+    await renderer.flush()
+    mic.speakFrame(true)
+    await renderer.advance(100)
+    mic.speakFrame(true)
+    client.finishAudio()
+    assert.equal(client.bus.ui.playing, false)
+    client.audio('s1', 2)
+    await renderer.flush()
+    mic.speakFrame(true)
+    assert.equal(client.bus.ui.playing, true, 'no idle VAD report is needed to reset the old count')
+    await renderer.advance(100)
+    mic.speakFrame(true)
+    assert.equal(client.bus.ui.playing, true)
+    await renderer.advance(100)
+    mic.speakFrame(true)
+    assert.equal(client.bus.ui.playing, false, 'three fresh reports still interrupt with no startup grace period')
+    await renderer.flush()
+
+    const unconfirmed = { speechConfirmed: false }
+    mic.partialFn('莫名其妙的输入。', unconfirmed)
+    assert.equal(draft, '', 'unconfirmed preview must not become draft text')
+    mic.segmentFn('莫名其妙的输入。', unconfirmed)
+    await renderer.advance(20)
+    assert.deepEqual(submissions, [], 'a finalized string alone does not authorize auto-send')
+
+    mic.segmentFn('继续刚才的任务。', { speechConfirmed: true })
+    await renderer.advance(19)
+    assert.deepEqual(submissions, [])
+    await renderer.advance(1)
+    assert.deepEqual(submissions, ['继续刚才的任务。'], 'confirmed speech sends at the configured delay')
+
+    await renderer.render()
+    mic.segmentFn('我确认手动发送这一句。', { ...unconfirmed, force: true })
+    assert.deepEqual(submissions, ['继续刚才的任务。', '我确认手动发送这一句。'])
+  } finally {
+    globalThis.fetch = fetch
+    renderer.close()
+    client.close()
+    delete globalThis.__micEngine
+  }
+})
+
 function makeFakeAudioContext(decodeImpl) {
   const srcs = []
   class FakeAudioContext {

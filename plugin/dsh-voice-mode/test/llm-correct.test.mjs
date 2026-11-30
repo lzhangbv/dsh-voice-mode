@@ -470,10 +470,10 @@ await t('wiring：client 四站（DEFAULT_BOOT/VoiceBootConfig/bootNow/fetchConf
 await t('wiring：submitDraftNow 纠错预步（默认关才走+命令不纠错+失败回退 runSubmit）', () => {
   const idx = clientSrc.indexOf("bootNow().llmCorrect === true")
   assert.ok(idx >= 0, '缺纠错分支条件')
-  // 窗口取到纠错分支结束（下一个 '}, AUTO_SEND' 定时器注册处）而非固定长度：
-  // client 侧有效性复核块在历次审查中逐轮增厚，固定窗口会把 runSubmit 切在窗外。
-  const branchEnd = clientSrc.indexOf('}, AUTO_SEND', idx)
-  const win = clientSrc.slice(idx - 100, branchEnd > idx ? branchEnd : idx + 400)
+  // 检查到下一个函数声明，给纠错分支的有效性复核留出空间。
+  const branchEnd = clientSrc.indexOf('const scheduleAutoSend =', idx)
+  assert.ok(branchEnd > idx, '缺自动发送调度函数')
+  const win = clientSrc.slice(idx, branchEnd)
   assert.ok(win.includes("draftSnapshot.startsWith('/')"), '命令草稿未排除（会绕过宿主 adjudication）')
   assert.ok(win.includes('correctDraft(draftSnapshot).then'), '未走 correctDraft')
   assert.ok(win.includes('runSubmit(finalText)'), '未回退 runSubmit（纠错失败=不发送）')

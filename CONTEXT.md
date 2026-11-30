@@ -7,7 +7,7 @@
 
 ## 是什么
 
-DSH 语音双工插件：进入语音模式 → 流式识别入草稿 → 静音累积、长静音自动发送 → 按句朗读+字幕 → 开口打断。识别本地（zipformer2 流式 + SenseVoice 定稿）；TTS 默认 Edge 云端，本地 VITS / Kokoro 可选（int8 默认 / fp32 更好音质）。
+DSH 语音双工插件：进入语音模式 → 流式识别入草稿 → 静音累积、长静音自动发送 → 按句朗读+字幕 → 开口打断。识别本地（zipformer2 流式 + SenseVoice 定稿）。TTS 默认在线 Edge 小晓，可选本地 VITS 或 Kokoro（默认 FP32，可选 int8）。
 
 ## 打断检测链（架构）
 
@@ -25,15 +25,15 @@ DSH 语音双工插件：进入语音模式 → 流式识别入草稿 → 静音
 - **回声消除以浏览器原生 AEC 为主**（AEC3=52ms 线性+RES，正确拿同页 Web Audio 参考，常见外放/耳机已够用）；自研 AEC 仅原生失效时兜底。详见 docs/adr/0001。
 - 门控用峰值保持（echoPeak），非瞬时值。
 - 检测 VAD 阈值 0.35（灵敏），端点 VAD 阈值 0.5（保守断句）。
-- 打断计数**仅在播放期累积**（非播放期清零），否则用户说自己的话的残留计数会在 AI 开播瞬间误打断。
+- 打断计数**仅在当前播放窗口累积**。每次开始和停止播放同步清零，播放检测回包按窗口隔离。自动发送的转写须由同段 VAD 确认有人声，按住说话和手动发送仍可直接提交。
 - 段生命周期：host 按 sessionId→epoch 嵌套 Map；finalize 幂等（缓存定稿文本 + 并发守卫），client 对瞬时失败有界重试（3 次）——不丢句。
 - **唤醒词链（issue #10 + 后续真机排查）**：匹配 = startsWith 快路径 + 容错慢路径（lead ≤3 字符平移 + Levenshtein ≤1，窗口 w±1 且 ≥2 字；单字词不走慢路径）。待机态 partial 也上屏（「说『x』开始 · 转写」复合显示）；待机段**静音 ≥ silenceMs 即弃段**（防段首毒化 + 自愈 host 流丢头）；待机段清空统一走 `clearWakeSegment()`（`segmentEpoch++` 作废在途 partial + 水位归零 + host 流清场）。`resetGate` 保证「host 清场先落地、partial 后上行」——hardBreak 的 /cancel asr.reset 与 reset=1 双清场竞态是「打断后卡住」根因。打断门控是 VAD 与唤醒词无关；每句断句/打断后回待机需重说唤醒词。
 - **待机段音频组装 = 与正常聆听路径同构（真机「唤醒词几乎无法触发」流程根因，2026-09-18 修）**：① **朗读期不入段并清残留**（自聊守卫，对齐正常路径的 isPlaying 分支）——否则 TTS 回声累积进待机段，朗读结束后第一次 partial 把「AI 的话 + 唤醒词」整段上传 → 头部锚定必失配；② **开口后尾随静音也入段上传**——流式解码器要尾随音频才 flush 得出尾字，只发超门限帧会让用户一停口就没有新帧、不再发 partial，4 字唤醒词只剩 2 字（编辑距离 2 > 1 → 失配）；③ **prePad 补起始音**（弱起音不被切）。
   ④ **命中不丢段**：用户常把命令与唤醒词连说（「你好小李你给我说100个字」），命中时命令前半句已在同一段里，清段/清 host 流会把它整段吃掉、只剩尾部几个字（「完全无法使用」根因）；改为保留音频继续识别，定稿时用 `stripWakePrefix` 从文本头部剥掉唤醒词（找不到就原样保留——**保内容优先**，多留一个词好过丢一句命令）。
   ⑤ **命中置 `speechActive` 并结转 `silenceMs`**（D4：命中发生在用户停口之后时，尾随静音不定稿 → 命令悬挂；台架 LAG=3000ms 实证 0 条定稿）；⑥ **只喊唤醒词不关命令窗口**（D5：剥完为空时保持聆听，否则「唤醒词…停顿…命令」的命令会被当待机音频丢弃）。待机段计入 `speechMs`（过 MIN_SPEECH_MS）。真机台架 `test/wake-flow.test.mjs`（假浏览器+假 host 驱动真引擎；D1-D5 每处都有反向验证）。
 - **输出链路静默丢音（2026-09-18 真机「AI 回复偶尔不朗读」，2026-11-21 补重试预算）**：三类原因——① 云端 TTS 单句重试（最多 3 次，受 `synthBudgetMs` 6s 单句墙钟预算约束，慢超时不叠加 3 倍等待）期间经 `onRetry` → `tts-retry` 状态条提示进度，耗尽后 `onSkip` → host `tts-skip` → 客户端提示（流式回合未结束前保留队列累计 `failStreak`）；② 浏览器挂起 AudioContext 后播放被调度但**无声**（UI 仍显示朗读中、字幕照走）→ 现 `push()` 先 `warm()`（resume）+ 全局 pointerdown/keydown 恢复；③ SSE 丢帧致整句不完整 → 按设计丢弃坏句（`chunkId !== curChunkCount`），留 `tts-drop-sentence` 诊断。`engine.duck()` 为未启用预留挂点（增益恒 1，无静音风险）。回合 aborted 时不 flush 残句 = 有意（用户打断了不想听）。
-- **断句静音阈值由设置 silenceMs 真实驱动**（端点 VAD minSilenceDuration = silenceMs/1000，默认 1500ms；
-  客户端静音计时仅作 VAD 缺失兜底）。**发送为累积模式**：定稿进草稿，再等固定 1200ms 自动发送，也可通过 Ctrl/hold 立即发送，
+- **断句静音阈值由设置 silenceMs 驱动**（端点 VAD minSilenceDuration = silenceMs/1000，默认 500ms；
+  客户端也可按静音超时触发定稿）。**发送为累积模式**，定稿进草稿，再按配置等待后自动发送（默认 20ms），也可通过 Ctrl/hold 立即发送，
   连续多段拼成一条消息（内部仍按 30s 分块识别、跨块拼接）。
 - **观测栅格 128ms**（64ms 帧 + `>=100ms` 阈值需攒两帧），三档确认窗 384/256/128ms；
   打断确认下限 = 2×128 = 256ms。真机实测 252~272ms、端到端 199~597ms（2026-09-02）。
@@ -59,13 +59,13 @@ DSH 语音双工插件：进入语音模式 → 流式识别入草稿 → 静音
 
 | 键 | 默认 | 语义 |
 |---|---|---|
-| ttsEngine | vits | 朗读引擎 edge / vits / kokoro / openai / mimo（即时；openai 为自建或托管 `POST /v1/audio/speech`；mimo 为小米 `POST /v1/chat/completions`，**独立 mimoTts.apiKey**；两者失败均自动回退本地） |
-| kokoroModel | int8 | Kokoro 精度 int8（109MB，CPU）/ fp32（311MB，音质更好）；即时切换，两档共用 103 音色 |
-| voice | 按引擎 | VITS 说话人名 / Kokoro sid 或中文名 / Edge ShortName / OpenAI 兼容引擎自由文本（即时） |
+| ttsEngine | edge | 朗读引擎 edge / vits / kokoro / openai / mimo（即时；openai 为自建或托管 `POST /v1/audio/speech`；mimo 为小米 `POST /v1/chat/completions`，**独立 mimoTts.apiKey**；两者失败均自动回退本地） |
+| kokoroModel | fp32 | Kokoro 精度 int8（109MB，CPU）/ fp32（311MB，音质更好）；即时切换，两档共用 103 音色 |
+| voice | Edge 小晓 | VITS 说话人名 / Kokoro sid 或中文名 / Edge ShortName / OpenAI 兼容引擎自由文本（即时） |
 | bargeInMode | detect | detect：探测本机原生 AEC，生效则自动打断，未生效则切换为 manual；manual 长按打断；auto 强制自动打断 |
 | echoGateDb | 6 | 打断要求 peak 高于 floor 此 dB；打不断降 3-4、噪音误打断升 8-10 |
 | interruptLevel | 0 | 确认帧数 3/2/1，越低越稳越慢 |
-| mode / silenceMs / shortcut / autoResume | toggle/1500/Ctrl+Shift+V/false | 交互（toggle 持续聆听 / hold 按住说话 / **once 说完就关**，PR #16）/静音断句/快捷键/切回自动恢复 |
+| mode / silenceMs / shortcut / autoResume | toggle/500/Ctrl+Shift+V/false | 交互（toggle 持续聆听 / hold 按住说话 / **once 说完就关**，PR #16）/静音断句/快捷键/切回自动恢复 |
 | readAloud | tool | tool 由模型在语音会话中调用 speak / voice 自动朗读语音模式回复 / always 自动朗读当前可见会话的所有回复 / off 从不朗读 |
 | showStatusBar | true | PR #16：输入框上方语音状态条；关则状态只显于麦克风按钮（计时在按钮下方、提示在按钮旁） |
 | showCaptions | true | PR #16：朗读字幕浮层；关则不显示字幕 |
@@ -87,20 +87,21 @@ DSH 语音双工插件：进入语音模式 → 流式识别入草稿 → 静音
 | idleTimeoutMinutes | 5 | 无活动自动退出语音模式（朗读计为活动） |
 | modelHost | ''（官方源） | 模型下载源，国内可填 `https://hf-mirror.com`；允许自定义需 `allowCustomModelHost` |
 | autoSend | true | 定稿后自动发送（关=只填输入框不发送） |
+| autoSendDelayMs | 20 | 定稿后的自动发送等待（毫秒，0–5000），下次进入语音模式生效 |
 | composerShortcut | Alt+Enter | 光标在输入框时切语音模式的快捷键；留空=禁用；不插入换行 |
 | spokenFormat | true | 朗读前把 Markdown/代码块等转成口语化文本 |
 | senseVoice | true | 是否启用 SenseVoice 定稿通道（关则只用流式 zipformer） |
 | wakeWord | '' | 唤醒词（留空关闭，只在 toggle 模式下使用） |
 | toolBeep | false | 工具调用提示音（AI 调工具时轻响，避免误以为卡住） |
 
-**生效时机四档**（Issue #15 批 6）：① 即时（引擎/音色/语速/口语化提示词/模型镜像）② 下次识别（定稿重译/ITN）③ 下一段话（silenceMs 端点）④ 下次进入语音模式（其余，含上表大部分）。设置卡片顶部显示「已保存未生效」项及当前生效值（与运行态 boot 快照比对）。**自动发送附加等待固定 1200ms**（批 5，与 silenceMs 解耦——调低断句阈值不再压缩发送窗）。
+**生效时机四档**（Issue #15 批 6）：① 即时（引擎/音色/语速/口语化提示词/模型镜像）② 下次识别（定稿重译/ITN）③ 下一段话（silenceMs 端点）④ 下次进入语音模式（其余，含上表大部分）。设置卡片顶部显示「已保存未生效」项及当前生效值（与运行态 boot 快照比对）。自动发送等待 `autoSendDelayMs` 和断句阈值 `silenceMs` 独立配置。
 
 ## 诊断
 
 `localStorage.setItem('dsh-voice-mode.telemetry','1')` 后刷新 → `[dsh-voice] <event> {json}` 控制台日志 + 状态条诊断行（delay/floor/resid/peak）。`build=<git短哈希>` 确认版本。
 
 延迟埋点链（状态条逐段耗时，2026-11-03 补 final-ready）：**说完 → 端点 → 提交 → 定稿就绪 → 首Token → 首句 → 首chunk → 首音**。
-「提交→定稿就绪」= 宿主定稿耗时（zipformer 尾垫 + SenseVoice 整段重译，关键路径会等 SenseVoice，上限 20s）；「定稿就绪→首Token」= 草稿→发送等待→提交→LLM 首 token（toggle 模式含固定 1200ms 发送窗，hold 模式无）。
+「提交→定稿就绪」是宿主定稿耗时（zipformer 尾垫 + SenseVoice 整段重译，关键路径会等 SenseVoice，上限 20s）。「定稿就绪→首Token」包括草稿到发送的等待、提交和 LLM 首 token（toggle 模式的发送窗默认 20ms，hold 模式松手跳过发送窗）。
 埋点只在开启时记录；旧轮迟到事件按轮次丢弃，不跨轮混算。
 
 ## 已知待办（短期，做完即删；历史批次队列归档于 docs/archive/plans/implementation-plan-2026-09-14.md）

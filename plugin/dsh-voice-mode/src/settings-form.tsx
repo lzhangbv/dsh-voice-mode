@@ -31,6 +31,7 @@ import { resolvePresetVoice } from './voice-resolution.ts'
 import { computePendingFields } from './effective-pending.ts'
 import { REPLACEMENTS_MAX_PAYLOAD_BYTES, replacementsPayloadBytes } from './asr-replacements.ts'
 import { formatShortcutForDisplay } from './mic-gesture.ts'
+import { AUTO_SEND_DELAY, DEFAULT_SILENCE_MS, DEFAULT_TTS_ENGINE, DEFAULT_EDGE_VOICE, DEFAULT_KOKORO_MODEL } from './voice-defaults.ts'
 
 const IS_MAC_UI = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '')
 
@@ -299,7 +300,7 @@ const ENGINE_DEFAULT_VOICE: Record<string, string> = {
   // 避免「config 直连」与「面板切引擎」落到不同默认音色。
   vits: 'suyingxue',
   kokoro: 'zf_xiaobei',
-  edge: 'zh-CN-XiaoxiaoNeural',
+  edge: DEFAULT_EDGE_VOICE,
   // 空 = 用配置里的 openaiTts.voice（服务端音色名各家不同，没有通用默认）。
   openai: '',
   mimo: 'mimo_default',
@@ -2124,6 +2125,7 @@ const NEXT_ENTRY_FMT: Record<string, (v: unknown) => string> = {
   bargeInMode: (v) => tr(v === 'auto' ? 'bargeInAuto' : v === 'manual' ? 'bargeInManual' : 'bargeInDetect'),
   echoGateDb: (v) => `${v} ${tr('unitDb')}`,
   autoSend: (v) => (v ? tr('valueOn') : tr('valueOff')),
+  autoSendDelayMs: (v) => `${v} ${tr('unitMs')}`,
   autoResume: (v) => (v ? tr('valueOn') : tr('valueOff')),
   mode: (v) => tr(v === 'hold' ? 'modeHold' : v === 'once' ? 'modeOnce' : 'modeToggle'),
   wakeWord: (v) => (v ? tr('valueQuoted').replace('{value}', String(v)) : tr('valueOff')),
@@ -2695,7 +2697,7 @@ export function VoiceSettingsCard({
   }, [value.ttsEngine])
   // 朗读引擎（设置项，即时生效）：决定音色列表与试听行为。
   // 引擎种类来自单一真源（engine-kind.ts）；未知值按 vits 处理（与 host 侧 asTtsEngineKind 一致）。
-  const engine = asTtsEngineKind(value.ttsEngine)
+  const engine = asTtsEngineKind(value.ttsEngine ?? DEFAULT_TTS_ENGINE)
   // Edge 全量音色：选 Edge 时从 /voices 拉取（几百个），失败回退常用 14 个。存原始数据，标签在渲染时按当前语言生成。
   const [edgeRaw, setEdgeRaw] = useState<EdgeRawVoice[] | null>(null)
   useEffect(() => {
@@ -2854,6 +2856,16 @@ export function VoiceSettingsCard({
                 <Row name="autoSend" desc={tr('descAutoSend')}>
                   <CheckRow field="autoSend" checked={value.autoSend !== false} score={scope} />
                 </Row>
+                <Row name="autoSendDelayMs" desc={tr('descAutoSendDelay')}>
+                  <NumberField
+                    score={scope}
+                    field="autoSendDelayMs"
+                    value={value.autoSendDelayMs ?? AUTO_SEND_DELAY.defaultMs}
+                    min={AUTO_SEND_DELAY.minMs}
+                    max={AUTO_SEND_DELAY.maxMs}
+                    step={100}
+                  />
+                </Row>
                 <GroupTitle>{tr('secInterrupt')}</GroupTitle>
                 <Row name="interruptLevel" desc={tr('descInterrupt')}>
                   <SegGroup
@@ -2889,7 +2901,7 @@ export function VoiceSettingsCard({
                   </span>
                 </Row>
                 <Row name="silenceMs" desc={tr('descSilence')}>
-                  <NumberField score={scope} field="silenceMs" value={value.silenceMs ?? 1500} min={500} max={30000} step={100} />
+                  <NumberField score={scope} field="silenceMs" value={value.silenceMs ?? DEFAULT_SILENCE_MS} min={500} max={30000} step={100} />
                 </Row>
                 <GroupTitle>{tr('secShortcut')}</GroupTitle>
                 <Row name="shortcut" desc={tr('descShortcut')}>
@@ -2966,7 +2978,7 @@ export function VoiceSettingsCard({
                     <SegGroup
                       score={scope}
                       field="kokoroModel"
-                      value={value.kokoroModel}
+                      value={value.kokoroModel ?? DEFAULT_KOKORO_MODEL}
                       options={[
                         { v: 'int8', label: tr('kokoroModelInt8') },
                         { v: 'fp32', label: tr('kokoroModelFp32') },

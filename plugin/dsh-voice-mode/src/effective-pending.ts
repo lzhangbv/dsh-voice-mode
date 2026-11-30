@@ -21,6 +21,7 @@ export const NEXT_ENTRY_FIELD_SPECS: readonly PendingField[] = [
   { key: 'bargeInMode', label: 'bargeInModeLabel' },
   { key: 'echoGateDb', label: 'echoGateDbLabel' },
   { key: 'autoSend', label: 'autoSendLabel' },
+  { key: 'autoSendDelayMs', label: 'autoSendDelayMsLabel' },
   { key: 'autoResume', label: 'autoResumeLabel' },
   { key: 'mode', label: 'modeLabel' },
   { key: 'wakeWord', label: 'wakeWordLabel' },

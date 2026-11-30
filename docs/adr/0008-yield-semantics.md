@@ -19,7 +19,7 @@ dsh-voice-mode 当前的"让位"仅有两个层：
 | 层 | 实现 | 文件:行 |
 |---|---|---|
 | 物理层（声学） | 录音 → VAD → 端点检测 → 硬打断 | `src/asr.ts:172`（历史时点快照） 的 `MAX_SEGMENT_MS` 声明（段长上限，`:972-976` 使用；原写 `:936-945` 是 preRoll 累积区、与该常量无关）+ `src/client.tsx` 的 `hardBreak` 定义（`const hardBreak = async`；原值 1946 与 2026-10-21 前快照的 `:2392` 均已漂移——2026-10-21 R15-J 改按**符号锚**重锚） |
-| 物理层（回声门） | echoPeak/echoFloor + echoGateDb 双讲冻结 | `src/asr.ts:1012-1092`（echoPeak/Floor 跨区）+ ADR-0006 真机结论：原生 AEC 生效时**从未被执行**，因为 VAD 已先拦截 |
+| 物理层（回声门） | echoPeak/echoFloor + echoGateDb 双讲冻结 | `src/asr.ts:1093-1100`（echoPeak/Floor 跨区）+ ADR-0006 真机结论：原生 AEC 生效时**从未被执行**，因为 VAD 已先拦截 |
 
 **完全缺失的层**：**人格层 / 社会-语用层让位**——LLM 没有"何时该停、停多久、是否该接住用户的'嗯'/'对'/'so'"的指令。
 
@@ -117,9 +117,9 @@ YIELDING (let the user interrupt)
 
 - `src/prompts.ts` `spokenPrompt`（2026-10-02 自 `src/index.ts` 的 `VOICE_SPOKEN_PROMPT`（**原名**，原址 `:103-110`）迁入；基础 4 句口语化 + ADR-0008 #2 让位段，Phase 1 已落地，见 :199）
 - `src/index.ts` 的 `system-prompt/assemble` 注入点（`ctx.on('system-prompt/assemble'`；原值 896 与 2026-10-21 前快照的 `:966`/`:966-972` 均已漂移——2026-10-21 R15-J 改按**符号锚**重锚，行号待最终 HEAD 稳定后统一回填）
-- `src/asr.ts:1012-1092`（echoFloor/echoPeak 跨区 + ADR-0006 真机结论）
+- `src/asr.ts:1093-1100`（echoFloor/echoPeak 跨区 + ADR-0006 真机结论）
 - `src/asr.ts:192`（历史时点快照）（wakeEnabled 唤醒词门：唤醒词非空且非 hold 模式，逻辑可参考）
-- `src/asr-host.ts:708`（finalize 同步路径 `finalizeP`，"不丢句"不变量；原 653/584 锚点已漂移，本轮刷新）
+- `src/asr-host.ts:720`（finalize 同步路径 `finalizeP`，"不丢句"不变量；原 653/584 锚点已漂移，本轮刷新）
 - `src/tts-queue.ts:633`（`cancel()` 硬打断；epoch 守卫；不丢句；原值 580/379 已漂移，本轮刷新）
 - `src/tts-queue.ts`（`q.epoch` 逐队列代际字段——epoch 通道本体：类型声明 `QueuedSentence.epoch` :204 / `SessionQueue.epoch` :212（接口 :207），自增 :366（prune 路径）/ :455（cancel）/ :471（re-enter 新队列），入队快照 :444，泵内守卫 :490（break）/ :511（continue）。**勘误（2026-10-20）**：原「`_SSMLTemplate` epoch 通道」全 src 0 命中，系幻影符号。**刷新口径声明（2026-10-21）**：原 `:296`（setEngine）/`:382`（cancel）两处自增锚点系幻影符号——HEAD 中 `cancel` 的 `q.epoch++` 在 :455、`:296` 与 `:382` 均无自增语句；原 `:371` 入队快照实为 :444、原 `:416`/`:437` 泵内守卫实为 :490/:511。**fix-host R14 引擎级 closed 标志改动的终验至今未做**（原 :124 文末「需终验」为遗留待办），故本段锚点为 2026-10-21 符号定位结果，不构成 R14 终验结论）
 - `src/client.tsx` 的 `hardBreak` 定义（`const hardBreak = async`；原值 1946 与 2026-10-21 前快照的 `:2392` 均已漂移——旧文自述的「Δ946」与自述现值互相矛盾，已更正；2026-10-21 R15-J 改按**符号锚**重锚）

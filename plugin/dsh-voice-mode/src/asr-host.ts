@@ -40,6 +40,7 @@ interface SherpaVad {
   front(): { samples: Float32Array; start: number }
   pop(): void
   clear(): void
+  reset(): void
   free(): void
 }
 const { createOnlineRecognizer, createVad } = sherpa_onnx as unknown as {
@@ -95,6 +96,11 @@ export interface AsrRuntimeOptions {
   replaceText?: (text: string, isFinal?: boolean) => string
 }
 
+interface AsrTranscript {
+  text: string
+  speechConfirmed?: boolean
+}
+
 export interface AsrRuntime {
   /**
    * 处理一段 PCM：final=false 返回 partial；final=true 返回定稿并销毁该段流。
@@ -112,10 +118,10 @@ export interface AsrRuntime {
     epoch?: number,
     /** 批 7N：manual 模式下用户是否按住 mic/Ctrl。auto 模式忽略。 */
     manualPressed?: boolean,
-  ): Promise<{ text: string; loading?: boolean; endpoint?: boolean; isSpeech?: boolean }>
+  ): Promise<AsrTranscript & { loading?: boolean; endpoint?: boolean; isSpeech?: boolean }>
   /** 播放期打断检测通道（vadOnly）：AI 朗读中客户端常规 partial 断流，
    *  此方法只喂独立检测 VAD（不进 ASR 流、不碰端点 VAD），返回帧级 isSpeech。 */
-  detect(sessionId: string, samples: Float32Array): Promise<{ isSpeech: boolean }>
+  detect(sessionId: string, samples: Float32Array, playbackEpoch?: number): Promise<{ isSpeech: boolean }>
   /** 丢弃某会话的进行中段（语音模式退出/被打断时）。 */
   reset(sessionId: string): void
   /** 释放 runtime（清定时器 + 全部段）；插件卸载时调用。 */
@@ -241,6 +247,7 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
     stream: SherpaStream
     fed: number
     vad: SherpaVad | null
+    speechConfirmed: boolean
     /** P2-2：VAD 段完成后的待确认端点（仅语义需升档时存在）。 */
     pendingEndpoint: { at: number; confirmMs: number; textAtPending: string } | null
     /** 上次 partial 文本（P2-2 无新实词提前判完判据）。 */
@@ -290,12 +297,12 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
   /** 进行中的段：sessionId -> epoch -> 段对象。改嵌套 Map（弃 sessionId#epoch 字符串拼接）：
    *  epoch 单调 + 按 sessionId 分组，天然消除「# 分隔符」与「前缀清理跨会话误清」两类边界。 */
   const segments = new Map<string, Map<number, Segment>>()
-  /** 已定稿文本缓存：sessionId -> epoch -> 文本。finalize 幂等 + 客户端对瞬时失败的
+  /** 已定稿缓存：sessionId -> epoch -> 转写和语音判定。finalize 幂等 + 客户端对瞬时失败的
    *  final 重试时返回同文；同时作废「定稿后迟到 partial 重建幽灵段」。 */
-  const finalized = new Map<string, Map<number, string>>()
-  /** 定稿进行中：sessionId -> epoch -> Promise<text>。并发 final（客户端重试撞上首发
+  const finalized = new Map<string, Map<number, AsrTranscript>>()
+  /** 定稿进行中：sessionId -> epoch -> 定稿结果。并发 final（客户端重试撞上首发
    *  定稿的 senseP 窗口）共享同一结果，防「首发已删段未缓存、重试重建空段」丢句。 */
-  const finalizing = new Map<string, Map<number, Promise<string>>>()
+  const finalizing = new Map<string, Map<number, Promise<AsrTranscript>>>()
   /** 会话 reset 代际（重入/打断递增）：在途 finalize 完成时据此判定是否还能写缓存，
    *  防「重入后 epoch 归零，撞上旧会话陈旧缓存条目返回错误文本」的重入冲突。 */
   const resetGen = new Map<string, number>()
@@ -418,17 +425,18 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
     const vadPath = await ensureVadModel()
     if (!vadPath || seg.freed || recognizerDisposed) return null
     if (seg.vad) return seg.vad
-    // 端点 VAD 的静音阈值跟随设置（秒）：默认 1500ms，给思考停顿留空间；
+    // 端点 VAD 的静音阈值跟随设置（秒），用于判定是否说完；
     // 检测 VAD（打断）仍用短阈值 0.35 + 默认 0.5s，与断句解耦。
     seg.vad = newVad(vadPath, 0.5, silenceMs() / 1000)
     return seg.vad
   }
   /** 播放期检测通道 VAD 池：按会话独立实例（跨段纪元存活）。只喂 vadOnly 音频，
    *  不与端点 VAD 共享状态——朗读期回声/人声若混入端点 VAD 会污染断句判定。 */
-  const detectVads = new Map<string, SherpaVad>()
+  type PlaybackVad = { vad: SherpaVad; playbackEpoch?: number }
+  const detectVads = new Map<string, PlaybackVad>()
   /** 检测 VAD 最近使用时刻（90s 清扫依据；reset/dispose 之外的生命周期兜底）。 */
   const detectVadLastUse = new Map<string, number>()
-  const ensureDetectVad = async (sessionId: string): Promise<SherpaVad | null> => {
+  const ensureDetectVad = async (sessionId: string): Promise<PlaybackVad | null> => {
     if (recognizerDisposed) return null
     const existing = detectVads.get(sessionId)
     if (existing) return existing
@@ -438,9 +446,9 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
     if (existingAfter) return existingAfter
     // 检测 VAD 更灵敏（0.35 vs 端点 0.5）：打断要抓轻声/正常音量的人声前沿，
     // 0.5 会让 VAD 闪烁（真→假→真），confirmMs 飙到 1~2.7s。端点 VAD 仍 0.5（断句保守）。
-    const vad = newVad(vadPath, 0.35)
-    detectVads.set(sessionId, vad)
-    return vad
+    const detector = { vad: newVad(vadPath, 0.35) }
+    detectVads.set(sessionId, detector)
+    return detector
   }
 
   // --- P4-1 SenseVoice 定稿重译：懒下载 + 懒创建（失败自然降级 zipformer 定稿）。 ---
@@ -601,10 +609,10 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
       const finMap = finalized.get(sessionId)
       const myGen = resetGen.get(sessionId) ?? 0 // 定稿代际快照：会话 reset 时递增
       const cached = finMap?.get(epoch)
-      if (cached !== undefined) return { text: cached }
+      if (cached !== undefined) return cached
       // 并发 final 守卫前置：同 epoch 已在定稿时立刻复用（避免再重建段或重复解码）。
       const existingInflight = finalizing.get(sessionId)?.get(epoch)
-      if (final && existingInflight) return { text: await existingInflight }
+      if (final && existingInflight) return existingInflight
       let sessSegs = segments.get(sessionId)
       if (!sessSegs) {
         sessSegs = new Map<number, Segment>()
@@ -613,7 +621,7 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
       let seg = sessSegs.get(epoch)
       if (!seg) {
         if (samples.length === 0 && final) return { text: '' }
-        seg = { stream: rec.createStream(), fed: 0, vad: null, pendingEndpoint: null, lastText: '', allSamples: [], lastActivity: Date.now(), freed: false }
+        seg = { stream: rec.createStream(), fed: 0, vad: null, speechConfirmed: false, pendingEndpoint: null, lastText: '', allSamples: [], lastActivity: Date.now(), freed: false }
         sessSegs.set(epoch, seg)
       }
       seg.lastActivity = Date.now()
@@ -647,12 +655,13 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
         // P2-1/P2-2：同一增量喂 Silero VAD；完整说话段（静音 ≥ 0.5s）完成 → 端点判定。
         // P2-2/P2-3 语义确认窗口：短句保底 CONFIRM_MIN_MS（200ms）；长句 350ms；列举连词结尾升档 800ms。
         // 待确认期间「又开口（RMS 续说）」取消端点；达到 confirmMs 才判完成（不再用 CONFIRM_MIN_MS 短路升档窗口）。
-        if (!final) {
+        // 定稿也检查尚未上传的尾部。末包才到时使用已预热的 VAD，避免为一次定稿等待模型下载。
+        if (!final || seg.vad || vadModelReady) {
           const vad = await ensureSessionVad(seg)
           if (seg.freed || recognizerDisposed) return { text: '' }
           if (vad) {
             // 1) 确认窗口内的次批增量：先判续说/到点。
-            if (seg.pendingEndpoint) {
+            if (!final && seg.pendingEndpoint) {
               const now = Date.now()
               const rms = rmsOf(inc)
               if (rms > VAD_CONTINUE_RMS) {
@@ -664,10 +673,13 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
             }
             // 2) 喂 VAD，检测新完整段。
             vad.acceptWaveform(inc)
+            const detected = vad.isDetected()
+            const completed = !vad.isEmpty()
+            seg.speechConfirmed ||= detected || completed
             // 打断根治：isDetected() 为帧级实时「当前是否正在检测到语音」，
             // 随 partial 响应下行，客户端据此驱动打断（已取代 RMS 能量快路径）。
-            isSpeech = vad.isDetected()
-            if (!vad.isEmpty()) {
+            if (!final) isSpeech = detected
+            if (!final && completed) {
               // 取最后一段的语音时长（确认窗口伸缩依据）。
               let spokenMs = 0
               while (!vad.isEmpty()) {
@@ -685,12 +697,12 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
           }
         }
       }
-      if (!final) return { text, endpoint, isSpeech }
+      if (!final) return { text, endpoint, isSpeech, speechConfirmed: seg.speechConfirmed }
       if (seg.freed || recognizerDisposed) return { text: '' }
       // 并发 final 守卫：同 epoch 已在定稿 → 等待并复用其结果。
       const inflightMap = finalizing.get(sessionId)
       const inflightP = inflightMap?.get(epoch)
-      if (inflightP) return { text: await inflightP }
+      if (inflightP) return inflightP
       // 同步摘除本段（先于 free）：否则 senseP 窗口内 reset()/dispose() 会遍历 segments
       // 对已 free 的 stream/vad 二次释放（WASM double-free Blocker）。
       sessSegs.delete(epoch)
@@ -740,13 +752,14 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
         // 空串掩蔽修复：SenseVoice 返回空/空白视同未产出，回退 zipformer 定稿。
         return (sense && sense.trim() ? sense : settled) || ''
       })().then((finalText) => {
-        if ((resetGen.get(sessionId) ?? 0) !== myGen) return finalText
+        const transcript = { text: finalText, speechConfirmed: seg.speechConfirmed }
+        if ((resetGen.get(sessionId) ?? 0) !== myGen) return transcript
         let fm = finalized.get(sessionId)
         if (!fm) {
-          fm = new Map<number, string>()
+          fm = new Map<number, AsrTranscript>()
           finalized.set(sessionId, fm)
         }
-        fm.set(epoch, finalText)
+        fm.set(epoch, transcript)
         if (fm.size > 32) {
           const busy = finalizing.get(sessionId)
           for (const [k] of fm) {
@@ -758,21 +771,21 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
         const ff = finalizing.get(sessionId)
         ff?.delete(epoch)
         if (ff && ff.size === 0) finalizing.delete(sessionId)
-        return finalText
+        return transcript
       }).catch((e) => {
         // I7 修复：与 .then 同口径校验代际——旧定稿在 reset+新会话 epoch=0 后抛错不得删新登记。
-        if ((resetGen.get(sessionId) ?? 0) !== myGen) return ''
+        if ((resetGen.get(sessionId) ?? 0) !== myGen) return { text: '' }
         const ff = finalizing.get(sessionId)
         ff?.delete(epoch)
         if (ff && ff.size === 0) finalizing.delete(sessionId)
         console.warn('[dsh-voice-mode] finalize failed: ' + redactSecrets(e))
-        return ''
+        return { text: '' }
       })
       if (!inflightMap) {
-        finalizing.set(sessionId, new Map<number, Promise<string>>())
+        finalizing.set(sessionId, new Map<number, Promise<AsrTranscript>>())
       }
       finalizing.get(sessionId)!.set(epoch, finalizeP)
-      return { text: await finalizeP }
+      return finalizeP
     })
   }
 
@@ -822,7 +835,7 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
     for (const [sid, at] of detectVadLastUse) {
       if (now - at > SEGMENT_IDLE_MS) {
         try {
-          detectVads.get(sid)?.free?.()
+          detectVads.get(sid)?.vad.free?.()
         } catch {
           // ignore
         }
@@ -843,11 +856,17 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
 
   return {
     feed,
-    detect: async (sessionId, samples) => {
+    detect: async (sessionId, samples, playbackEpoch) => {
       // 打断根治：检测通道 fail-closed——VAD 模型缺失返回 false（不打断，
       // 客户端计数随之清零，防残留累计误触发）。
-      const vad = await ensureDetectVad(sessionId)
-      if (!vad) return { isSpeech: false }
+      const detector = await ensureDetectVad(sessionId)
+      if (!detector || detectVads.get(sessionId) !== detector) return { isSpeech: false }
+      const { vad } = detector
+      if (playbackEpoch !== undefined && playbackEpoch !== detector.playbackEpoch) {
+        if (detector.playbackEpoch !== undefined && playbackEpoch < detector.playbackEpoch) return { isSpeech: false }
+        vad.reset()
+        detector.playbackEpoch = playbackEpoch
+      }
       detectVadLastUse.set(sessionId, Date.now())
       if (samples.length > 0) vad.acceptWaveform(samples)
       const speech = vad.isDetected()
@@ -872,7 +891,7 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
       const dv = detectVads.get(sessionId)
       if (dv) {
         try {
-          dv.free?.()
+          dv.vad.free?.()
         } catch {
           // ignore
         }
@@ -913,7 +932,7 @@ export function createAsrRuntime(options: AsrRuntimeOptions): AsrRuntime {
       recognizer = null
       for (const [, dv] of detectVads) {
         try {
-          dv.free?.()
+          dv.vad.free?.()
         } catch {
           // ignore
         }
@@ -1129,8 +1148,14 @@ export function handleAsrRequest(
     // （自聊防护丢弃语音帧入段），此通道只喂独立检测 VAD 返回 isSpeech，
     // 不进 ASR 流、不碰端点 VAD——让「开口打断」在朗读中真实可用。
     if (url.searchParams.get('vadOnly') === '1') {
+      const playbackParam = url.searchParams.get('playbackEpoch')
+      const playbackEpoch = playbackParam === null ? undefined : Number(playbackParam)
+      if (playbackEpoch !== undefined && (!Number.isSafeInteger(playbackEpoch) || playbackEpoch < 0)) {
+        respondJson(res, 400, { code: 'bad_request', error: 'invalid playback epoch' })
+        return
+      }
       void asr
-        .detect(sessionId, samples)
+        .detect(sessionId, samples, playbackEpoch)
         .then((out) => {
           respondJson(res, 200, { isSpeech: out.isSpeech })
         })
@@ -1152,6 +1177,7 @@ export function handleAsrRequest(
         const body: Record<string, unknown> = { text: out.text }
         if (out.endpoint) body.endpoint = true
         if (out.isSpeech !== undefined) body.isSpeech = out.isSpeech
+        if (out.speechConfirmed !== undefined) body.speechConfirmed = out.speechConfirmed
         respondJson(res, 200, body)
       })
       .catch((e: unknown) => {

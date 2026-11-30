@@ -66,14 +66,17 @@ writeFileSync(
     },
     createVad() {
       const q = []
+      let detected = false
       return {
         acceptWaveform() {
+          detected ||= globalThis.__auditMock.vadDetected ?? false
           if (globalThis.__auditMock.vadEmitsOnce) {
             globalThis.__auditMock.vadEmitsOnce = false
             q.push({ samples: new Float32Array(globalThis.__auditMock.vadSpokenSamples) })
           }
         },
-        isDetected() { return false },
+        isDetected() { return detected },
+        reset() { detected = false; q.length = 0 },
         isEmpty() { return q.length === 0 },
         front() { return q[0] },
         pop() { q.shift() },
@@ -108,6 +111,54 @@ const mockState = {
   streams: [],
 }
 globalThis.__auditMock = mockState
+
+test('Transcript speech confirmation is segment-local and survives final retries', async () => {
+  const runtime = createAsrRuntime({
+    cacheDir: tmp,
+    modelHost: () => '',
+    allowCustomModelHost: false,
+    senseVoice: () => false,
+    senseITN: () => true,
+    silenceMs: () => 1000,
+    bargeInMode: () => 'auto',
+    broadcast: () => {},
+  })
+  const samples = new Float32Array(1600)
+  const noMoreSamples = new Float32Array(0)
+  mockState.text = '有文字也不代表录到了人声'
+  try {
+    mockState.vadDetected = true
+    assert.equal((await runtime.detect('s-voice-gate', samples, 1)).isSpeech, true)
+    mockState.vadDetected = false
+    assert.equal((await runtime.detect('s-voice-gate', samples, 1)).isSpeech, true, 'the stub retains speech in the same playback window')
+    assert.equal((await runtime.detect('s-voice-gate', samples, 3)).isSpeech, false, 'old detector state resets in a new window')
+    mockState.vadDetected = true
+    assert.equal((await runtime.detect('s-voice-gate', samples, 1)).isSpeech, false, 'a stale request cannot reopen the old window')
+    mockState.vadDetected = false
+    assert.equal((await runtime.detect('s-voice-gate', samples, 3)).isSpeech, false)
+
+    const noise = await runtime.feed('s-voice-gate', samples, false, 0, 1)
+    assert.equal(noise.speechConfirmed, false)
+    const rejected = await runtime.feed('s-voice-gate', noMoreSamples, true, samples.length, 1)
+    assert.deepEqual(rejected, { text: mockState.text, speechConfirmed: false })
+    assert.deepEqual(await runtime.feed('s-voice-gate', samples, true, 0, 1), rejected)
+
+    await runtime.feed('s-voice-gate', samples, false, 0, 2)
+    mockState.vadDetected = true
+    const confirmedAtTail = await runtime.feed('s-voice-gate', samples, true, samples.length, 2)
+    assert.equal(confirmedAtTail.speechConfirmed, true, 'the final chunk can supply speech evidence')
+    const speech = await runtime.feed('s-voice-gate', samples, false, 0, 3)
+    assert.equal(speech.speechConfirmed, true)
+    mockState.vadDetected = false
+    const spoken = await runtime.feed('s-voice-gate', samples, true, samples.length, 3)
+    assert.equal(spoken.speechConfirmed, true, 'trailing silence does not erase earlier speech in the same segment')
+    const next = await runtime.feed('s-voice-gate', samples, true, 0, 4)
+    assert.equal(next.speechConfirmed, false, 'the next segment must earn its own confirmation')
+  } finally {
+    mockState.vadDetected = false
+    runtime.dispose()
+  }
+})
 
 test('B3: decode 让出期间并发 reset 与双 final → stream.free 仅调一次且零 UAF', async () => {
   mockState.streams = []

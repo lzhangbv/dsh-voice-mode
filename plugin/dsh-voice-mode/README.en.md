@@ -16,12 +16,12 @@ Full-duplex voice conversation plugin for **DeepSeek Harness (DSH)** across Web 
 
 ## Key Capabilities
 
-- **Host-side streaming speech recognition (ASR / STT)**: runs `zipformer2` streaming recognition and optional `SenseVoice` finalization (punctuation + inverse text normalization) locally via `sherpa-onnx`. Words stream into the composer draft as you speak, split after ~1.5 s of silence, and auto-send after ~1.2 s more quiet (or stay in the draft as dictation when auto-send is off).
+- **Host-side streaming speech recognition (ASR / STT)**: runs `zipformer2` streaming recognition and optional `SenseVoice` finalization (punctuation + inverse text normalization) locally via `sherpa-onnx`. Words stream into the composer draft as you speak, use a 500 ms silence threshold, and auto-send after a 20 ms wait following finalization by default (or stay in the draft as dictation when auto-send is off).
 - **Three interaction modes**: **Continuous listening (`toggle`)**, **Push-to-talk (`hold`, via pointer/touch on the mic button or holding `Ctrl` / macOS `⌃ Control`)**, and **One-shot (`once`)** — switchable live from Settings, right-click menu, or touch `⋯` menu.
 - **Desktop voice in the background**: once continuous listening is active, switching apps still allows you to speak, interrupt playback, and submit voice instructions. Leaving voice mode or reaching the idle timeout stops microphone capture.
 - **End voice mode by speaking**: say “End the voice conversation” to stop microphone capture and playback. The chat remains available for typing and receiving job results.
 - **Microphone mute**: select “Mute microphone” beside the voice button to suspend capture while you type or listen to spoken replies. Select “Unmute” to speak again.
-- **Five read-aloud TTS engines**: local Chinese `vits` by default; Microsoft Edge online TTS and offline bilingual zh+en `kokoro` (103 voices); 7 built-in OpenAI-compatible online presets (with independent per-preset API keys) plus custom endpoints; and Xiaomi MiMo TTS — with automatic 30-second local fallback on remote timeout or failure.
+- **Five read-aloud TTS engines**: Microsoft Edge online TTS with Xiaoxiao by default, plus local Chinese `vits` and offline bilingual zh+en `kokoro` (103 voices); 7 built-in OpenAI-compatible online presets (with independent per-preset API keys) plus custom endpoints; and Xiaomi MiMo TTS — with automatic 30-second local fallback on remote timeout or failure.
 - **Live caption overlay & compact button UI**: bottom-right caption overlay with 4 font-size tiers, 3 width tiers, mobile safe-area inset handling, and recent 8-sentence history; turning off both the status bar and captions folds all voice indicators, timers, and error badges onto the single mic button.
 - **True barge-in & backchannel yielding**: speaking during playback cancels queued audio and keeps the agent turn running while salvaging the 250 ms pre-onset speech buffer so initial syllables are not swallowed; short backchannels (`right`, `嗯`, `对`) pause playback for 1.5 s instead of aborting the reply; loudspeaker setups without native echo cancellation automatically degrade to hold-to-interrupt.
 - **Editable post-ASR replacements & wake word**: maintain custom post-recognition replacement rules with hit counters right inside the Settings panel, with optional pre-send LLM typo correction and standby wake-word activation.
@@ -61,7 +61,7 @@ Restart the DSH host process after installing or updating the bundle. On first e
 | --- | --- | --- | --- |
 | Enter / exit voice mode | `Ctrl+Shift+V` | `⌃ Control + ⇧ Shift + V` | App-wide toggle (uses `Control` on macOS by default, not `⌘ Command`; customizable or clearable in Settings → Shortcuts) |
 | Toggle from composer | `Alt+Enter` | `⌥ Option + Return` | Toggles voice mode while focused in the chat composer without inserting a newline; leaves `Ctrl/⌘ + Enter` intact for sending |
-| Continuous listening (`toggle`) | Speak directly; hold `Ctrl` to send now | Speak directly; hold `⌃ Control` to send now | Splits into draft after ~1500 ms silence and auto-sends after ~1.2 s more quiet; hold `Ctrl` / `⌃ Control` ≥250 ms while speaking to send immediately on release |
+| Continuous listening (`toggle`) | Speak directly; hold `Ctrl` to send now | Speak directly; hold `⌃ Control` to send now | Uses a 500 ms silence threshold and auto-sends 20 ms after finalization by default; hold `Ctrl` / `⌃ Control` ≥250 ms while speaking to send immediately on release |
 | Push-to-talk (`hold`) — pointer/touch | Hold the mic button, release to send | Hold the mic button, release to send | From idle, **hold the mic button directly to start recording**, release to send, and voice mode auto-exits once the reply finishes; swipe up or press `Esc` to cancel |
 | Push-to-talk (`hold`) — keyboard | Hold `Ctrl` (≥220 ms) | Hold `⌃ Control` (≥220 ms) | While voice mode is active, hold `Ctrl` / `⌃ Control` to record continuously and release to send; `Esc`, window blur, or pressing another key combo cancels the segment |
 | One-shot (`once`) | Speak one turn; auto-exits after reply | Speak one turn; auto-exits after reply | Turns off the mic after sending and exits once read-aloud finishes; holding mic or `Ctrl` / `⌃ Control` during playback interrupts and resumes listening |
@@ -79,21 +79,22 @@ Restart the DSH host process after installing or updating the bundle. On first e
 
 ![Redesigned 4-tab Settings Panel](https://raw.githubusercontent.com/qishuilalala/dsh-voice-mode/HEAD/plugin/dsh-voice-mode/assets/settings-panel.png)
 
-### Settings Reference (36 Keys)
+### Settings Reference (37 Keys)
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `ttsEngine` | `vits` | Read-aloud engine: `vits` local Chinese (default) / `edge` Microsoft online / `kokoro` local zh+en / `openai` OpenAI-compatible server / `mimo` Xiaomi MiMo; **applies live** |
-| `kokoroModel` | `int8` | Kokoro model precision: `int8` (default, ~109 MB, CPU-friendly) / `fp32` (~311 MB, higher fidelity); shares 103 voices; **applies live** |
-| `voice` | per engine | Voice id: 5 VITS speakers; 103 Kokoro voices (dropdown + ◀▶ stepper, popular male voices `62/68/75/76` pinned); 322 Edge voices; inline "Preview" button synthesizes a sample live; **applies live** |
+| `ttsEngine` | `edge` | Read-aloud engine: `vits` local Chinese / `edge` Microsoft online (default) / `kokoro` local zh+en / `openai` OpenAI-compatible server / `mimo` Xiaomi MiMo; **applies live** |
+| `kokoroModel` | `fp32` | Kokoro model precision: `int8` (~109 MB, CPU-friendly) / `fp32` (default, ~311 MB, higher fidelity); shares 103 voices; **applies live** |
+| `voice` | Edge Xiaoxiao | Voice id: 5 VITS speakers; 103 Kokoro voices (dropdown + ◀▶ stepper, popular male voices `62/68/75/76` pinned); 322 Edge voices; inline "Preview" button synthesizes a sample live; **applies live** |
 | `rate` | `1.1` | Playback speed multiplier (`0.5` slow – `2.0` fast); **applies live** |
 | `interruptLevel` | `0` | Barge-in sensitivity (host VAD frame count + echo gate): `0` high threshold (3 frames) / `1` medium (2 frames) / `2` low (1 frame) |
 | `bargeInMode` | `detect` | Barge-in mode: `detect` probes native browser echo cancellation (falls back to hold-to-interrupt during playback when inactive) / `auto` speak-to-interrupt (headphones) / `manual` hold mic or `Ctrl` to interrupt (loudspeakers) |
 | `echoGateDb` | `6` | Fallback echo-gate threshold (`3`–`12` dB) used only when native AEC is unavailable |
-| `silenceMs` | `1500` | Silence duration in milliseconds (`500`–`30000`) that ends a spoken sentence |
+| `silenceMs` | `500` | Silence duration in milliseconds (`500`–`30000`) that ends a spoken sentence |
 | `idleTimeoutMinutes` | `5` | Minutes of inactivity before auto-exiting voice mode (`1`–`120`; playback and running turns renew activity, capped at 2 hours) |
 | `modelHost` | empty (official) | Model download mirror override (e.g. `https://hf-mirror.com` for mainland China); applies on the next download attempt |
 | `autoSend` | `true` | Auto-send after silence (consecutive segments join into one message); when off, transcripts stay in the draft (holding `Ctrl` or releasing in `hold` still sends); **applies live** |
+| `autoSendDelayMs` | `20` | Extra delay after transcript finalization before auto-send, in milliseconds (`0`–`5000`; `0` skips this wait). Independent of the silence threshold. **Applies the next time voice mode is entered.** |
 | `autoResume` | `false` | Automatically re-enter voice mode when switching back to your last active voice session (off by default) |
 | `mode` | `toggle` | Interaction mode: `toggle` continuous listening / `hold` push-to-talk / `once` single turn then auto-exit; **applies live** |
 | `readAloud` | `tool` | Read-aloud scope: `tool` the model calls `speak` in an active voice session / `voice` automatically read voice-mode replies / `always` automatically read all visible-session replies / `off` never; **applies live** |
@@ -119,6 +120,8 @@ Restart the DSH host process after installing or updating the bundle. On first e
 | `yieldMs` | `1500` | Backchannel yield window in milliseconds (`500`–`3000`) before playback resumes automatically |
 | `bargeInSalvage` | `true` | Barge-in speech salvage: merges 250 ms pre-onset audio from the playback ring buffer into the new ASR segment so initial words are preserved |
 | `llmCorrect` | `false` | Optional pre-send LLM pass to fix homophones/typos/punctuation using the host's configured model (falls back to raw transcript on error or timeout) |
+
+Auto-send requires the voice activity detector to confirm speech in the same segment. Unconfirmed transcripts stay out of the auto-send draft. With auto-send off, you can edit and submit the draft yourself. Push-to-talk also supports explicit submission.
 
 **Four effect-timing tiers**: ① **Immediate** (shortcuts, interaction mode, read-aloud scope, auto-send, caption/status-bar toggles, TTS engine/preset/keys/voice/rate, replacement rules, spoken-format prompt, model mirror) ② **Next recognition** (SenseVoice finalization, ITN) ③ **Next utterance** (silence threshold) ④ **Next voice-mode entry** (barge-in sensitivity/mode, echo gate, wake word, caption dimensions, idle timeout). Pending changes display a banner at the top of the settings card showing their **current effective values**.
 

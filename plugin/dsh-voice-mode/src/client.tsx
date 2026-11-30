@@ -5,7 +5,7 @@
  * Ctrl+Shift+V；激活后输入框上方常驻状态条（conversation.input.dock）。
  * 全局单活（Q9）：host 为真相源 + SSE mode 广播纠正多标签页漂移；切换会话/
  * 被抢占自动让出（Q11）。打字即退出（Q13 双通道不混入）。
- * 输入链路（§8.3）：持续聆听 -> 端点判定（host Silero VAD 优先，静音 1500ms 兜底）-> partial 轮询
+ * 输入链路（§8.3）：持续聆听 -> 端点判定（host Silero VAD 与客户端静音计时）-> partial 轮询
  * 字幕预览 -> 定稿进草稿 + 自动提交；按住 Ctrl 强制立即发送。
  */
 import * as React from 'react'
@@ -48,6 +48,7 @@ import { resolvePresetVoice } from './voice-resolution.ts'
 import { setRuntimeBoot } from './runtime-boot.ts'
 import { MAX_PLAYBACK_SENTENCES, type PlaybackPosition } from './speech-playback.ts'
 import { activeLocale, bindLocale, t, useLang, type TKey } from './i18n.ts'
+import { AUTO_SEND_DELAY, DEFAULT_SILENCE_MS } from './voice-defaults.ts'
 
 /**
  * 打断根治阶段二：isSpeech 连续 true 计数（模块级；全局单活架构下 createVoiceBus
@@ -60,6 +61,11 @@ let interruptFirstAt = 0
 /** 连续「假」样本数（打断确认迟滞）：单拍假不衰减计数，连续 2 拍假才衰减——
  *  缓解 Silero VAD 音节边缘抖动导致的 confirmMs 飙高（566~2796ms 真机实测）。 */
 let isSpeechFalseRun = 0
+function resetInterruptConfirmation(): void {
+  isSpeechTrueCount = 0
+  interruptFirstAt = 0
+  isSpeechFalseRun = 0
+}
 /** 403 重入冷却时刻（对抗审查 I3：无退避会与对端互踢振荡，打爆 /toggle）。 */
 let lastReenterAt = 0
 /** 跨会话切换收口时暂存的定稿草稿（防旧会话 A 的迟到定稿写进新会话 B 的输入框；切回 A 时回填）。 */
@@ -361,6 +367,7 @@ interface VoiceBus {
   runStarted(sessionId: string): void
   /** isPlaying 尾音截止墙钟：playing 或回声尾音宽限期内均视为「AI 正在朗读」。 */
   playingTailUntil(): number
+  playbackEpoch(): number
   /** I18：插件卸载/热重载时释放 SSE 连接与定时器。 */
   dispose(): void
 }
@@ -387,11 +394,6 @@ const SAMPLE_RATE_16K = 16000
  * 归零后由 NLMS 的 160ms 全窗口自适应学习任意路径延迟（合成模型：2~150ms 全路径一致消除）。
  */
 const ECHO_DELAY_MS = 0
-/** Issue #15 批 5：自动发送附加窗（ms）——与端点静音阈值 silenceMs **解耦**的固定值。
- *  原实现直接用 bootNow().silenceMs：用户按问题⑦调低 silenceMs 会连带压缩「断句后
- *  再等一会儿才发」的窗口 → 长句在自然停顿处被切成多条发出（碎片化回归）。端点语义
- *  （多快算说完）仍由 silenceMs 独占，本常量只决定「说完之后额外等多久」。 */
-const AUTO_SEND_EXTRA_MS = 1200
 /** playing 从 true→false 后的回声尾音宽限（扬声器残响/硬件缓冲仍会被麦克风采到）。
  *  此窗口内 isPlaying 仍判 true，防「句播完瞬间的残响」漏入 ASR → 自聊/多重声音。 */
 const ECHO_TAIL_MS = 400
@@ -1079,10 +1081,11 @@ function createVoiceBus(basePath: string = BASE_PATH, ctx?: any): VoiceBus {
   }
   const DEFAULT_BOOT: VoiceBootConfig = {
     basePath: BASE_PATH,
-    silenceMs: 1500,
+    silenceMs: DEFAULT_SILENCE_MS,
     interruptLevel: 0,
     idleTimeoutMinutes: 5,
     autoSend: true,
+    autoSendDelayMs: AUTO_SEND_DELAY.defaultMs,
     autoResume: false,
     mode: 'toggle',
     readAloud: 'tool',
@@ -1146,6 +1149,7 @@ function createVoiceBus(basePath: string = BASE_PATH, ctx?: any): VoiceBus {
   let source: EventSource | null = null
   /** playing 从 true→false 的墙钟时刻（回声尾音宽限起点，见 ECHO_TAIL_MS）。 */
   let playingEndAt = 0
+  let playbackEpoch = 0
   /** 批 5 / ADR-0008 Phase 1：backchannel 让位窗口截止时间戳（ms）。
    *  onBackchannel 触发时 setBackchannelHold(now + 1500)；hold 期间 TTS 帧在 audioListeners 回调内丢弃（字幕同帧丢）；
    *  hardBreak 路径清 0（真打断优先）；hold 到期后正常播放恢复。 */
@@ -1323,6 +1327,10 @@ function createVoiceBus(basePath: string = BASE_PATH, ctx?: any): VoiceBus {
   // 恒 false → ECHO_TAIL_MS 400ms 回声尾音宽限（isPlaying 门）从未生效，
   // 句播完瞬间的残响漏入 ASR。提取为命名函数后两方同源，降沿只此一处记录。
   const setUi = (patch: Partial<VoiceUiState>): void => {
+    if (patch.playing !== undefined && patch.playing !== ui.playing) {
+      playbackEpoch++
+      resetInterruptConfirmation()
+    }
     // 会话切换时清空上一会话的字幕回看历史，避免跨会话串台。
     const curSid = activeSessionId ?? focusedSessionId
     if (curSid && captionSessionId && curSid !== captionSessionId) {
@@ -1958,6 +1966,7 @@ function createVoiceBus(basePath: string = BASE_PATH, ctx?: any): VoiceBus {
       // 晚 D 样本；固定 400ms 在 250ms 延迟路径下不足，残响会漏进 ASR/检测通道）。
       return playingEndAt + ECHO_TAIL_MS + (refDelaySamples / SAMPLE_RATE_16K) * 1000
     },
+    playbackEpoch: () => playbackEpoch,
     isPreemptedByOther(sessionId: string) {
       if (voiceActive !== null && voiceActive !== sessionId) return true
       if (voiceOwnerTab !== null && voiceOwnerTab !== TAB_ID) return true
@@ -2166,6 +2175,7 @@ interface VoiceBootConfig {
   interruptLevel: 0 | 1 | 2
   idleTimeoutMinutes: number
   autoSend: boolean
+  autoSendDelayMs: number
   /** 切换回上次语音会话时自动恢复（默认关）。 */
   autoResume: boolean
   /** once = 说完一段、回复读完后自动退出。 */
@@ -2566,10 +2576,11 @@ export function MicButton({
   const bootNow = (): VoiceBootConfig =>
     bus.ui.boot ?? {
       basePath: '/voice-mode',
-      silenceMs: 1500,
+      silenceMs: DEFAULT_SILENCE_MS,
       interruptLevel: 0,
       idleTimeoutMinutes: 5,
       autoSend: true,
+      autoSendDelayMs: AUTO_SEND_DELAY.defaultMs,
       autoResume: false,
       mode: 'toggle',
       readAloud: 'tool',
@@ -2639,6 +2650,7 @@ export function MicButton({
         interruptLevel: c.interruptLevel ?? cur.interruptLevel,
         idleTimeoutMinutes: c.idleTimeoutMinutes ?? cur.idleTimeoutMinutes,
         autoSend: c.autoSend ?? cur.autoSend,
+        autoSendDelayMs: c.autoSendDelayMs ?? AUTO_SEND_DELAY.defaultMs,
         autoResume: c.autoResume === true,
         mode: c.mode === 'hold' || c.mode === 'once' ? c.mode : 'toggle',
         ...displaySettings(c),
@@ -2978,7 +2990,7 @@ export function MicButton({
     runSubmit(draftSnapshot)
   }
 
-  /** 累积模式：断句（端点已等一个 silenceMs）后再等一个固定附加窗才发；
+  /** 累积模式：定稿后按自动发送等待设置计时；
    *  期间再开口由 onState('speech') → cancelAutoSend 取消，继续累积。 */
   const scheduleAutoSend = (): void => {
     cancelAutoSend()
@@ -2996,7 +3008,7 @@ export function MicButton({
         return
       }
       submitDraftNow()
-    }, AUTO_SEND_EXTRA_MS)
+    }, bootNow().autoSendDelayMs)
   }
 
   const clearOnce = (): void => {
@@ -3248,6 +3260,7 @@ export function MicButton({
       // 语音」——用户感知矛盾（以为打断了，AI 还在读）。连续拒断只 debugLog、
       // 无可感知出口；达 3 次给一次提示（单次抖动不噪，真回声环境才触发）。
       let echoRejectStreak = 0
+      let echoRejectEpoch = bus.playbackEpoch()
       debugLog('enter', {
         build: BUILD_TAG,
         mode: cfg.mode,
@@ -3321,6 +3334,7 @@ export function MicButton({
           isPlaying: () => bus.ui.playing || Date.now() < bus.playingTailUntil(),
           // I-18：裸播放态（不含尾窗），预录环/抢救种子以它划句边界。
           isPlayingRaw: () => bus.ui.playing,
+          playbackEpoch: bus.playbackEpoch,
           // 打断根治阶段二：服务端 Silero VAD 帧级检测下行 → 驱动打断（替代 RMS 能量快
           // 路径）。连续 confirmFrames 次 true（墙钟节拍 100ms/拍，三档确认约 0.3/0.2/0.1s）
           // 判真实人声前沿；仅 AI 朗读中（bus.ui.playing）触发 hardBreak，
@@ -3332,13 +3346,16 @@ export function MicButton({
             // 误判为语音导致自打断静音；打断改由显式手势触发。也不更新 isSpeech 徽标，
             // 避免回声造成「一直检测到语音」的假象。
             if (bargeInMode === 'manual') return
+            const playbackEpoch = bus.playbackEpoch()
+            if (echoRejectEpoch !== playbackEpoch) {
+              echoRejectEpoch = playbackEpoch
+              echoRejectStreak = 0
+            }
             // 打断检测只在 AI 朗读中有意义：非播放期清零计数。否则「用户说自己的话
             // 期间累积的计数」会在 AI 开播瞬间残留 ≥confirmFrames → confirmMs=0 立即
             // 误打断（实测「频繁打断」根因）。
             if (!bus.ui.playing) {
-              isSpeechTrueCount = 0
-              interruptFirstAt = 0
-              echoRejectStreak = 0 // 非播放期无拒断概念，计数归零
+              resetInterruptConfirmation()
               bus.setUi({ isSpeech: speech, echoDelayMs: bus.echoDelayMs(), echoLevels: engineRef.current?.echoLevels() })
               return
             }
@@ -3533,13 +3550,19 @@ export function MicButton({
         const next = cur.length < WAVE_BARS ? [...cur, l] : [...cur.slice(1), l]
         bus.setUi({ levels: next })
       })
-      engine.onPartial((text) => {
+      const voiceAutoSends = (): boolean => {
+        const { mode, autoSend } = bootNow()
+        return mode !== 'hold' && autoSend !== false
+      }
+      engine.onPartial((text, meta) => {
         // M6：退出后迟到 partial 不写草稿——asr.ts 的 emit 不查 active，退出后
         // engineRef.current 已置 null；迟到回调若继续写，会把旧会话的半句写进
         // 新会话草稿（退出后 state 为空串，wake 门恒真 + 无实例比对时必发生）。
         // 比对进入时捕获的引擎实例（本闭包的创建者），过期即整条忽略。
         if (engineRef.current !== engine || onceRef.current || bus.ui.micMuted) return
         bus.setUi({ partial: text })
+        // 语音证据不足时可预览，别让它成为下一次自动发送的草稿内容。
+        if (meta?.speechConfirmed === false && voiceAutoSends() && !engine.holding) return
         // 空 partial（刚起口未解出字）直接返回——不剥 live 尾（批 3 复审 OQ-2：剥了下一拍
         // 又补回，输入框可见闪烁；host partial 为段内累计，空即当前段尚无文本）。
         if (!text) return
@@ -3578,10 +3601,15 @@ export function MicButton({
       })
       engine.onSegment((text, meta) => {
         // 定稿进草稿（可编辑 Q13）。发送语义：累积模式——连续多段拼成一条消息，
-        // 静音到「发送阈值」（断句后额外等固定 AUTO_SEND_EXTRA_MS=1200ms，批 5 与 silenceMs 解耦）或按住 Ctrl / hold 松手才发，
+        // 定稿后按独立的自动发送等待计时，按住 Ctrl / hold 松手则直接发，
         // 不再每段定稿立即发送（长句碎片化/丢字的根因）。
         // once 等待中关麦后迟到的定稿：这句话已经发出去了，之后的残段不再写草稿/发送。
         if (onceRef.current || bus.ui.micMuted) return
+        if (meta?.speechConfirmed === false && voiceAutoSends() && !meta.force) {
+          if (!lastPartialRef.current) bus.setUi({ partial: '' })
+          bus.setNotice(t('unconfirmedSpeechNotice'))
+          return
+        }
         resetIdle()
         submitInFlightRef.current = false // Issue #15 批 3（审查 I-2）：新段=新提交周期
         bus.setUi({ partial: '' }) // 定稿即清实时字幕（防旧 partial 遮蔽思考/朗读状态条）
@@ -3626,8 +3654,11 @@ export function MicButton({
         // Issue #65：引用/附件非空时跳过定稿回填（同 onPartial 门控，防洗引用卡片）。
         if (!shouldSkipDraftWriteback(quoteRef.current, attachRef.current)) {
           try {
-            // M9：删 else-if 死分支——与 if 条件字面重复，永不可达。
-            if (typeof actions?.setDraft === 'function') actions.setDraft(nextDraft)
+            if (typeof actions?.setDraft === 'function') {
+              actions.setDraft(nextDraft)
+              // 0ms 自动发送可能先于宿主重渲染，提交时也要能读到这次定稿。
+              draftRef.current = nextDraft
+            }
           } catch {
             try {
               actions?.setDraft?.(trimmed)

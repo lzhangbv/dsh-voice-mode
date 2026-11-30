@@ -1,22 +1,14 @@
 /**
- * Issue #15 批 5：autoSend 附加窗与 silenceMs 解耦单测。
+ * 自动发送等待与断句静音阈值独立。
  * 运行：node test/autosend-decouple.test.mjs（npm test 串联）。
  *
- * 背景（用户反馈问题⑦）：用户调低「静音判定时长」（silenceMs）后，自动发送的附加等待
- * 被连带压缩——原实现 scheduleAutoSend 直接用 bootNow().silenceMs 计时，断句后立刻发，
- * 长句在自然停顿处被切成多条。修复：附加窗改固定常量 AUTO_SEND_EXTRA_MS=1200；
- * 端点语义（多快算说完）仍由 silenceMs 独占（asr.ts/asr-host.ts 不动）。
- *
- * 覆盖：
- *  1) 常量值为 1200 且 scheduleAutoSend 的 setTimeout 用它；
- *  2) scheduleAutoSend 不再读 silenceMs 计时（删耦合）；
- *  3) silenceMs 端点语义不变（引擎侧引用仍在）；
- *  4) 反向变异锁：把 setTimeout 计时改回 bootNow().silenceMs → 红。
  */
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { voiceClient } from './helpers/voice-client.mjs'
+import { micRenderer, reactStub, asrStub } from './helpers/mic-renderer.mjs'
 
 const here = fileURLToPath(new URL('.', import.meta.url))
 const root = join(here, '..')
@@ -32,18 +24,45 @@ const t = (name, fn) => {
 const clientSrc = read('src/client.tsx')
 const asrSrc = read('src/asr.ts')
 
-t('常量 AUTO_SEND_EXTRA_MS=1200 存在（模块级，与 ECHO_DELAY_MS 同区）', () => {
-  const m = /const AUTO_SEND_EXTRA_MS = (\d+)/.exec(clientSrc)
-  assert.ok(m, '缺 AUTO_SEND_EXTRA_MS 常量')
-  assert.equal(m[1], '1200', `常量值应为 1200（实际 ${m[1]}）`)
-})
-
-t('解耦：scheduleAutoSend 的 setTimeout 用 AUTO_SEND_EXTRA_MS', () => {
-  const idx = clientSrc.indexOf('const scheduleAutoSend =')
-  assert.ok(idx >= 0, '缺 scheduleAutoSend')
-  const win = clientSrc.slice(idx, idx + 900)
-  assert.ok(win.includes('}, AUTO_SEND_EXTRA_MS)'), 'setTimeout 未用固定附加窗')
-})
+for (const [configuredDelay, expectedDelay] of [[undefined, 20], [1200, 1200], [0, 0]]) {
+  const renderer = micRenderer()
+  const client = await voiceClient({ react: reactStub, 'asr.ts': asrStub })
+  const fetch = globalThis.fetch
+  const boot = { ...client.bus.ui.boot, silenceMs: 2000, autoSendDelayMs: configuredDelay }
+  globalThis.fetch = (url, init) => String(url).endsWith('/config')
+    ? Promise.resolve({ ok: true, json: async () => boot })
+    : fetch(url, init)
+  let draft = ''
+  const submissions = []
+  try {
+    await renderer.mount(() => client.MicButton({
+      bus: client.bus,
+      sessionId: 's1',
+      useSession: select => select({ running: false }),
+      useInput: select => select({ draft, phase: 'idle' }),
+      inputActions: { setDraft(value) { draft = value }, submit() { submissions.push(draft); draft = '' } },
+    }))
+    renderer.button().props.onClick({ detail: 1 })
+    await renderer.flush()
+    assert.equal(client.bus.activeSessionId, 's1')
+    const mic = globalThis.__micEngine
+    mic.segmentFn('一条测试消息', {})
+    if (expectedDelay > 0) await renderer.advance(expectedDelay - 1)
+    assert.deepEqual(submissions, [])
+    await renderer.advance(expectedDelay > 0 ? 1 : 0)
+    assert.deepEqual(submissions, ['一条测试消息'])
+    await renderer.render()
+    await renderer.advance(500)
+    t(`定稿后 ${expectedDelay}ms 自动发送一次（配置 ${configuredDelay ?? '缺省'}）`, () => {
+      assert.deepEqual(submissions, ['一条测试消息'])
+    })
+  } finally {
+    globalThis.fetch = fetch
+    renderer.close()
+    client.close()
+    delete globalThis.__micEngine
+  }
+}
 
 t('端点语义不变：asr.ts 端点判定仍比 config.silenceMs（精确形态锁，替代旧 n>=3 计数）', () => {
   // 旧实现 (asrSrc.match(/silenceMs/g) ?? []).length >= 3——实际 21 处，阈值无区分度
@@ -56,14 +75,6 @@ t('端点权威在 host VAD：asr-host.ts 的 seg.vad 仍用 silenceMs()/1000（
   assert.ok(hostSrc.includes('silenceMs() / 1000'), 'host VAD 端点阈值被改成常量——端点语义被破坏')
   // 检测 VAD（打断）仍与断句解耦（0.5 固定 + detect 短阈值）
   assert.ok(/newVad\(vadPath, 0\.5, silenceMs\(\) \/ 1000\)/.test(hostSrc), 'seg.vad 构造形态被改')
-})
-
-t('解耦负向锁：scheduleAutoSend 窗口内无任何 silenceMs / delay 计时耦合', () => {
-  // 合并旧三处负向检查（!bootNow().silenceMs / !const delay = / !silenceMs）——
-  // !includes('silenceMs') 最强，任意含 silenceMs 的计时形态（旧变量名 or 新写法）都红。
-  const idx = clientSrc.indexOf('const scheduleAutoSend =')
-  const win = clientSrc.slice(idx, idx + 900)
-  assert.ok(!win.includes('silenceMs'), 'scheduleAutoSend 窗口内出现 silenceMs——计时仍与断句阈值耦合')
 })
 
 t('门控保持：到点发射仍检查 speech/holding/playing/autoSend', () => {

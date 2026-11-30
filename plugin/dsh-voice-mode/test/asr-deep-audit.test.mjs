@@ -287,6 +287,42 @@ test('I2: onIsSpeech 同步调 discardSegment 后下轮 detect offset 仍从 0 �
   await eng.stop()
 })
 
+test('Late VAD responses must not count against a later playback window', async () => {
+  let resolveFirst
+  let detects = 0
+  const reports = []
+  let playbackEpoch = 1
+  globalThis.fetch = async (url) => {
+    if (new URL(url).searchParams.get('vadOnly') !== '1') return Response.json({})
+    if (++detects === 1) return new Promise(resolve => { resolveFirst = resolve })
+    return Response.json({ isSpeech: true })
+  }
+  const engine = createAsrEngine({
+    silenceMs: 1500,
+    basePath: '/voice-mode',
+    isPlaying: () => playbackEpoch % 2 === 1,
+    playbackEpoch: () => playbackEpoch,
+    onIsSpeech: value => reports.push(value),
+  }, 's-late-vad')
+  try {
+    await engine.start()
+    NOW += 200
+    pushFrame()
+    await flush()
+    assert.equal(detects, 1)
+    playbackEpoch += 2 // Stop and restart before the next capture callback.
+    resolveFirst(Response.json({ isSpeech: true }))
+    await flush()
+    assert.deepEqual(reports, [])
+    NOW += 200
+    pushFrame()
+    await flush()
+    assert.deepEqual(reports, [true])
+  } finally {
+    await engine.stop()
+  }
+})
+
 test('I3: discardSegment 延迟 reset 期间 beginHeld → reset 完成后状态保持 speech', async () => {
   let resolveReset
   globalThis.fetch = async (url) => {

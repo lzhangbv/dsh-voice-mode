@@ -60,6 +60,7 @@ import { asTtsEngineKind, isLocalEngine, TTS_ENGINE_KINDS, type TtsEngineKind } 
 import { MimoTtsEngine } from './tts-mimo.ts'
 import { endVoicePrompt, normalizePromptLang, previewSample, spokenPrompt, type PromptLang } from './prompts.ts'
 import { pickKnownKeys, readLegacyVoiceSettings, readOverrides, settingsFilePath, unknownKeys, writeOverrides } from './settings-store.ts'
+import { AUTO_SEND_DELAY, DEFAULT_SILENCE_MS, DEFAULT_TTS_ENGINE, DEFAULT_EDGE_VOICE, DEFAULT_KOKORO_MODEL } from './voice-defaults.ts'
 
 export const name = 'voice-mode'
 
@@ -215,12 +216,12 @@ const defaultModelCacheDir = (): string =>
 export interface VoiceSettingsValue {
   /** 朗读引擎：edge 微软云端（默认）/ vits 本地中文 / kokoro 本地中英；设置面板即时切换。 */
   ttsEngine: TtsEngineKind
-  /** Kokoro 模型精度（int8 默认 / fp32 音质更好；仅 kokoro 引擎生效，切换即时重建引擎）。 */
+  /** Kokoro 模型精度（默认 fp32；仅 kokoro 引擎生效，切换即时重建引擎）。 */
   kokoroModel: KokoroModel
   voice: string
   rate: number
   interruptLevel: 0 | 1 | 2
-  /** 静音停顿多少毫秒判定说完一句（Q5，默认 1500ms；端点优先由 host Silero VAD 判定）。 */
+  /** 静音停顿多少毫秒判定说完一句（端点由 host Silero VAD 与客户端静音计时判断）。 */
   silenceMs: number
   /** 空闲多少分钟自动退出语音模式（Q11，默认 5）。 */
   idleTimeoutMinutes: number
@@ -228,6 +229,8 @@ export interface VoiceSettingsValue {
   modelHost: string
   /** 定稿后是否自动发送（关 = 只进草稿，按住 Ctrl/松手仍可强制发送）。 */
   autoSend: boolean
+  /** 语音定稿后到自动发送的等待时间。 */
+  autoSendDelayMs: number
   /** 切换回上次语音会话时自动恢复语音模式（默认关；省去每次切换会话后重新点麦克风）。 */
   autoResume: boolean
   /** 交互模式：toggle 持续聆听+自动端点断句；hold 按住说话、松手发送；once 说完一段、回复读完后自动退出。 */
@@ -296,15 +299,16 @@ export interface VoiceSettingsValue {
 
 /** 平台常量默认（最底层；config base 与用户设置逐层覆盖）。 */
 const VOICE_SETTINGS_DEFAULTS: VoiceSettingsValue = {
-  ttsEngine: 'vits',
-  kokoroModel: 'int8',
-  voice: 'suyingxue',
+  ttsEngine: DEFAULT_TTS_ENGINE,
+  kokoroModel: DEFAULT_KOKORO_MODEL,
+  voice: DEFAULT_EDGE_VOICE,
   rate: 1.1,
   interruptLevel: 0,
-  silenceMs: 1500,
+  silenceMs: DEFAULT_SILENCE_MS,
   idleTimeoutMinutes: 5,
   modelHost: '',
   autoSend: true,
+  autoSendDelayMs: AUTO_SEND_DELAY.defaultMs,
   autoResume: false,
   mode: 'toggle',
   readAloud: 'tool',
@@ -359,6 +363,7 @@ const DESC = {
   idleTimeoutMinutes: en.descIdle,
   modelHost: en.descModelHost,
   autoSend: en.descAutoSend,
+  autoSendDelayMs: en.descAutoSendDelay,
   autoResume: en.descAutoResume,
   mode: en.descMode,
   readAloud: en.descReadAloud,
@@ -422,6 +427,7 @@ export function createVoiceSettingsSchema(defs?: Partial<VoiceSettingsValue>): z
     idleTimeoutMinutes: z.number().min(1).max(120).default(d.idleTimeoutMinutes).description(DESC.idleTimeoutMinutes),
     modelHost: z.string().default(d.modelHost).description(DESC.modelHost),
     autoSend: z.boolean().default(d.autoSend).description(DESC.autoSend),
+    autoSendDelayMs: z.number().min(AUTO_SEND_DELAY.minMs).max(AUTO_SEND_DELAY.maxMs).default(d.autoSendDelayMs).description(DESC.autoSendDelayMs),
     // 批 7N 重做 5/5：与 strings.ts descAutoResume 同步——明确「下次进入语音会话即生效」。
     autoResume: z.boolean().default(d.autoResume).description(DESC.autoResume),
     mode: z
@@ -564,7 +570,7 @@ export interface Config {
   rate: number
   /** 打断灵敏度档位：0 高门槛（默认）/ 1 中 / 2 低（Q10）。 */
   interruptLevel: 0 | 1 | 2
-  /** 静音停顿多少毫秒判定为说完一句（Q5，默认 1500ms）。 */
+  /** 静音停顿多少毫秒判定为说完一句。 */
   silenceMs: number
   /** 空闲多少分钟自动退出语音模式（Q11，默认 5）。 */
   idleTimeoutMinutes: number
@@ -572,6 +578,7 @@ export interface Config {
   //    派生（ctx.settings.register 已移除），故须与 VoiceSettingsValue 一一对应。 ——
   /** 定稿后是否自动发送（关 = 只进草稿，按住 Ctrl/松手仍可强制发送）。 */
   autoSend: boolean
+  autoSendDelayMs: number
   /** 切换回上次语音会话时自动恢复语音模式（默认关）。 */
   autoResume: boolean
   /** 交互模式：toggle 持续聆听+自动端点断句；hold 按住说话、松手发送；once 说完一段、回复读完后自动退出。 */
@@ -684,7 +691,7 @@ export const Config: z<Config> = z.object({
   ttsEngine: z.union(TTS_ENGINE_KINDS.map((k) => z.const(k)) as [z<TtsEngineKind>, ...Array<z<TtsEngineKind>>]).default(VOICE_SETTINGS_DEFAULTS.ttsEngine),
   openaiTts: OpenAiTtsConfig,
   mimoTts: MimoTtsConfig,
-  kokoroModel: z.union([z.const('int8'), z.const('fp32')]).default('int8'),
+  kokoroModel: z.union([z.const('int8'), z.const('fp32')]).default(VOICE_SETTINGS_DEFAULTS.kokoroModel),
   allowLan: z.boolean().default(false),
   asrReplacements: z.array(AsrReplacementSchema).default([]),
   allowCustomModelHost: z.boolean().default(false),
@@ -695,7 +702,7 @@ export const Config: z<Config> = z.object({
   // 两层同界：Config 是 baseline、settings schema 是覆盖层，任一层失守都让非法值直达运行时。
   rate: z.number().min(0.5).max(2).default(1.1),
   interruptLevel: z.union([z.const(0), z.const(1), z.const(2)]).default(0),
-  silenceMs: z.number().min(500).max(30000).default(1500),
+  silenceMs: z.number().min(500).max(30000).default(VOICE_SETTINGS_DEFAULTS.silenceMs),
   idleTimeoutMinutes: z.number().min(1).max(120).default(5),
   // 设置面板字段（与 VoiceSettingsValue 一一对应；0.1.7+ 由插件自身 Config 派生读取）。
   // 注意：刻意不标 .volatile() —— schemastery 3.18.4 的 volatile 会破坏 schema 函数
@@ -704,6 +711,7 @@ export const Config: z<Config> = z.object({
   // 0.1.7 功能读取走 config 直接读，不依赖 volatile（仅官方 UI 自动投影受影响，
   // 本插件自带 settings-form 设置面板 + /voice-mode/config，不受影响）。
   autoSend: z.boolean().default(true),
+  autoSendDelayMs: z.number().min(AUTO_SEND_DELAY.minMs).max(AUTO_SEND_DELAY.maxMs).default(AUTO_SEND_DELAY.defaultMs),
   autoResume: z.boolean().default(false),
   mode: z.union([z.const('toggle'), z.const('hold'), z.const('once')]).default('toggle'),
   readAloud: z.union([z.const('tool'), z.const('voice'), z.const('always'), z.const('off')]).default(VOICE_SETTINGS_DEFAULTS.readAloud),
@@ -739,14 +747,14 @@ export const Config: z<Config> = z.object({
 function voiceSettingsFromConfig(config: Config): VoiceSettingsValue {
   const {
     ttsEngine, kokoroModel, voice, rate, interruptLevel, silenceMs,
-    idleTimeoutMinutes, modelHost, autoSend, autoResume, mode, readAloud, showCaptions, showStatusBar, bargeInMode,
+    idleTimeoutMinutes, modelHost, autoSend, autoSendDelayMs, autoResume, mode, readAloud, showCaptions, showStatusBar, bargeInMode,
     echoGateDb, shortcut, composerShortcut, spokenFormat, senseVoice, wakeWord, toolBeep,
     senseITN, captionFontSize, captionMaxWidth, backchannelYield, yieldMs, bargeInSalvage, llmCorrect,
     asrReplacements,
   } = config
   return {
     ttsEngine, kokoroModel, voice, rate, interruptLevel, silenceMs,
-    idleTimeoutMinutes, modelHost, autoSend, autoResume, mode, readAloud, showCaptions, showStatusBar, bargeInMode,
+    idleTimeoutMinutes, modelHost, autoSend, autoSendDelayMs, autoResume, mode, readAloud, showCaptions, showStatusBar, bargeInMode,
     echoGateDb, shortcut, composerShortcut, spokenFormat, senseVoice, wakeWord, toolBeep,
     senseITN, captionFontSize, captionMaxWidth, backchannelYield, yieldMs, bargeInSalvage, llmCorrect,
     asrReplacements,
@@ -1706,6 +1714,7 @@ export function apply(ctx: Context, config: Config): void {
             idleTimeoutMinutes: vset.idleTimeoutMinutes,
             modelHost: vset.modelHost,
             autoSend: vset.autoSend,
+            autoSendDelayMs: vset.autoSendDelayMs,
             autoResume: vset.autoResume,
             mode: vset.mode,
             readAloud: currentReadAloud(),
